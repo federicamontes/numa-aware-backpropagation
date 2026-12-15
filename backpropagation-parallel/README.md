@@ -2,7 +2,7 @@
 
 In this project, the backpropagation algorithm in feedforward neural networks is implemented using standard C. A data structure to store and manipulate neural network weights is created. Algorithms are designed to perform forward propagation, back propagation, and update weights using Stochastic Gradient Descent (SGD) and Adam optimizers with mini-batching. The user can specify the number of hidden layers, number of neurons in each hidden layer, the loss function, the optimizer, and the activation function to be used. For demonstration, a neural network model is trained and tested on the MNIST dataset for handwritten digit recognition.
 
-**Novel Contribution:** This repository introduces a high-performance **NUMA-aware parallelization engine**. Using a custom Linux Kernel Module (LKM), it performs zero-copy $O(1)$ Page Middle Directory (PMD) switching at 2MB HugeTLB boundaries. This physically isolates process-private working buffers while allowing shared model parameters to be synchronized across multiple NUMA sockets. The parallelization is achieved transparently via GCC linker wrapping (`-Wl,--wrap`), requiring **zero modifications** to the standard serial machine learning logic.
+**Novel Contribution:** This repository introduces a high-performance **NUMA-aware parallelization engine**. Using a custom Linux Kernel Module (LKM), it performs zero-copy $O(1)$ Page Middle Directory (PMD) switching at 2 MiB PMD-aligned boundaries. This keeps working buffers process-private while allowing shared model parameters to be synchronized across multiple NUMA sockets. The parallelization is achieved transparently via GCC linker wrapping (`-Wl,--wrap`), requiring **zero modifications** to the standard serial machine learning logic.
 
 Original sequential code adapted from: [https://github.com/sm823zw/Neural-Network-Backprop-using-C/tree/allocation_nn](https://github.com/sm823zw/Neural-Network-Backprop-using-C/tree/allocation_nn)
 
@@ -50,7 +50,7 @@ make modules-unload
 
 ### 3. Compiling the Application Binaries
 
-Use the provided Makefile to compile the project. The build system supports compiling the standard sequential baseline alongside three distinct parallel synchronization modes.
+Run the following commands from `backpropagation-parallel/`. The build system supports compiling the standard sequential baseline alongside three distinct parallel synchronization modes. Test sources, object files and executables are located in `tests/`.
 
 | Make Command      | Generated Binary      | Description |
 |---                |---                    |          ---|
@@ -58,14 +58,20 @@ Use the provided Makefile to compile the project. The build system supports comp
 | `make async`      | `nn_app_numa_async`   | NUMA engine: asynchronous (Hogwild!-like) lock-free updates. |
 | `make atomic`     | `nn_app_numa_atomic`  | NUMA engine: atomic FAD (Fetch-And-Add) CAS loop updates. |
 | `make lock`       | `nn_app_numa_lock`    | NUMA engine: synchronous lock-based reduction (2-phase barriers). |
-| `make tests`      | `test_pes`, `test_correctness` | Compiles the hardware and mathematical validation suites. |
-| `make all-apps`   | All above             | Compiles all binaries and validation suites. |
-| `make clean`      |       —               | Removes all user-space object files (`.o`) and binaries. |
+| `make tests` | All five test executables in `tests/` | Compiles the validation suite without executing it. |
+| `make test_replica_init` | `tests/test_replica_init_async` | Compiles the replica initialization regression test (ASYNC). |
+| `make test_pes` | `tests/test_pes` | Compiles the PMD switching and workspace isolation test. |
+| `make test_correctness` | `tests/test_correctness` | Compiles the controlled numerical parity test. |
+| `make check-init` | `tests/test_replica_init_{async,atomic,lock}` | Builds and runs the replica initialization checks in all three modes. |
+| `make all-apps` | All application and test binaries | Compiles all binaries without running the tests. |
+| `make clean-tests` | — | Removes test executables and test object files. |
+| `make clean-userspace` | — | Removes userspace build artifacts; preserves kernel module build trees and `metrics_training.txt`. |
+| `make clean` | — | Cleans userspace and kernel module build artifacts and removes `metrics_training.txt`. |
 
 **Example build:**
 
 ```bash
-make clean
+make clean-userspace
 make all-apps
 ```
 
@@ -121,30 +127,75 @@ The program will print epoch-by-epoch metrics to the console and generate an out
 
 ## Testing & Validation Suite
 
-The project includes two *validation tests* to ensure the custom kernel memory management introduces no hardware faults or mathematical corruption.
-
-Compile the tests using: `make tests` (or `make all-apps`).
-
-### 1. Hardware & Memory Isolation Test (`test_pes`)
-Validates that the custom `pes` syscall correctly swaps PMD entries and that sibling workers on the same NUMA node do not clobber each other's private working memory.
-
-**Usage:** `./test_pes [num_numa_nodes] [num_workers]`
+The project includes three validation tests in `backpropagation-parallel/tests/`: replica initialization, controlled numerical parity, and PMD switching with process-private workspace isolation. All commands below are run from `backpropagation-parallel/`.
 
 ```bash
-# Test 4 workers sharing 2 NUMA sockets
-./test_pes 2 4
+make tests
 ```
 
-**Expected Output**: The test verifies that workers read the correct shared canaries for their respective sockets while maintaining perfectly isolated private writes. It should exit with >>> RESULT: SUCCESS <<<.
+This builds all test executables without executing them. The initialization and numerical parity tests require neither the custom kernel module nor the MNIST dataset. The PMD switching test requires the PES kernel module to be loaded when testing noncanonical views.
 
-###2. Mathematical Parity Test (test_correctness)
+### 1. Replica Initialization Regression Test (`test_replica_init.c`)
 
-Proves that the NUMA virtual memory layout and parallel gradient accumulation compute the exact same floating-point math as the standard heap-allocated sequential baseline.
+Before PMD switching, all shared internal pointers resolve to the canonical slab in the parent's address space. Calling `init_nn_shared()` on each replica descriptor would therefore repeatedly initialize slab 0. The corrected `setup_numa_model()` initializes slab 0 once and copies its payload into the remaining slabs, excluding the `NeuralNet` descriptor to preserve replica-specific canaries and metadata.
 
-**Usage:**
-`./test_correctness`
+The regression test inspects each logical replica through the parent's unswitched mapping using slab-local offsets. It checks:
 
-**Expected Output**: The suite runs identical inputs through Forward Propagation, Backpropagation Deltas, Gradient Accumulation, and 100 steps of Adam optimization. It calculates the maximum absolute difference between the standard model and the NUMA model. It should exit with Max Difference = 0.000000000000000e+00 and >>> FINAL RESULT: 100% BIT-FOR-BIT MATHEMATICAL PARITY CONFIRMED <<<.
+- Fixed canonical address, slab stride, mapping size and replica-specific canaries.
+- Layer dimensions, canonical pointer values at every pointer-table level and memory span bounds.
+- Finite and identical initialized weights, zero-initialized biases and Adam state, and zero reserved weight indices.
+
+**Run the complete initialization suite:**
+
+```bash
+make check-init
+```
+
+This builds `tests/test_replica_init_async`, `tests/test_replica_init_atomic` and `tests/test_replica_init_lock`, then runs five checks for each executable (15 checks in total). The tests use two logical replicas and the small `[3, 5, 2]` and MNIST `[784, 64, 32, 10]` network architectures.
+
+**Run individual checks (ASYNC example):**
+
+```bash
+make test_replica_init
+./tests/test_replica_init_async --layout-only
+./tests/test_replica_init_async --layout-only --mnist
+./tests/test_replica_init_async --probe
+./tests/test_replica_init_async
+./tests/test_replica_init_async --mnist
+```
+
+`--layout-only` checks allocation before numerical initialization; `--probe` compares one active weight across replicas; the default mode checks all shared numerical arrays. `--mnist` selects the larger architecture without loading the dataset.
+
+**Expected result:** All checks report `PASS` and exit with status 0. Before the initialization fix, the layout checks are expected to pass but the initialized weight comparisons fail. These tests validate logical replica contents for the tested architectures, not physical NUMA residency, arbitrary model sizes, PMD switching or concurrent update correctness.
+
+### 2. Controlled Numerical Parity Test (`test_correctness.c`)
+
+Compares a heap-allocated model and a NUMA-mapped model using identical manually initialized parameters and inputs. Both models use the same gradient accumulation and parameter update routines. The test checks shared/private memory separation, forward propagation, backpropagation deltas, accumulated gradients, one SGD update and 100 Adam updates.
+
+```bash
+make test_correctness
+./tests/test_correctness
+```
+
+**Expected result:** All checks pass within an absolute tolerance of `1e-12`, with finite numerical values and exit status 0. The revised test reports `>>> FINAL RESULT: CONTROLLED NUMERICAL PARITY WITHIN TOLERANCE <<<` on success. This is a controlled numerical comparison, not a proof of bit-for-bit parity with the complete sequential training algorithm.
+
+### 3. PMD Switching & Memory Isolation Test (`test_numa_nn.c` / `test_pes`)
+
+Checks the custom `pes` syscall's view selection through replica-specific canaries and tests process-private activation isolation across workers.
+
+**Usage:** `./tests/test_pes [num_numa_nodes] [num_workers]`
+
+```bash
+make test_pes
+# With the intended PES kernel module loaded:
+./tests/test_pes 2 4
+```
+
+The example launches four workers over two logical replicas. The revised test checks child termination status in addition to the canary, layer dimension and private activation checks.
+
+**Expected result:** Each worker observes its expected canary and retains its own activation value. The suite reports `>>> SUITE RESULT: SUCCESS ... <<<` and exits with status 0. This test does not establish physical NUMA page residency.
+
+The numerical parity and PMD switching executables are linked against the ASYNC implementation; only the replica initialization regression test is built and executed in all three synchronization configurations by `make check-init`.
 
 ## 📁 Directory Structure
 
@@ -164,8 +215,10 @@ Proves that the NUMA virtual memory layout and parallel gradient accumulation co
 │   ├── ipc_lock.h                   # 128-byte padded shared memory structures (Barriers/Mutexes)
 │   ├── activation.h                 # Shared math headers
 │   ├── read_data.h                  # Shared data loading logic
-│   ├── test_pes.c                   # Unit test: Kernel PMD switching and memory isolation
-│   ├── test_correctness.c           # Unit test: Deterministic mathematical parity validation
+│   ├── tests/                       # Validation sources and generated test artifacts
+│   │   ├── test_replica_init.c       # Replica layout and initialization regression test
+│   │   ├── test_numa_nn.c            # PMD switching and private workspace isolation
+│   │   └── test_correctness.c        # Controlled numerical parity test
 │   └── Makefile                     # Advanced build script for std/async/atomic/lock targets
 │
 ├── pte-entry-switcher/              # KERNEL: LKM support infrastructure
