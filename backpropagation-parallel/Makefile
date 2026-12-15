@@ -11,8 +11,10 @@ STD_TARGET         = nn_app_std
 ASYNC_TARGET       = nn_app_numa_async
 LOCK_TARGET        = nn_app_numa_lock
 ATOMIC_TARGET      = nn_app_numa_atomic
-TEST_TARGET        = test_pes
-CORRECTNESS_TARGET = test_correctness
+TEST_DIR           = tests
+TEST_TARGET        = $(TEST_DIR)/test_pes
+CORRECTNESS_TARGET = $(TEST_DIR)/test_correctness
+INIT_TARGETS       = $(addprefix $(TEST_DIR)/test_replica_init_,async atomic lock)
 
 # Linker wrap flags for NUMA memory remapping
 WRAP_FLAGS = -Wl,--wrap=newNet \
@@ -64,7 +66,24 @@ std: $(STD_TARGET)
 async: $(ASYNC_TARGET)
 lock: $(LOCK_TARGET)
 atomic: $(ATOMIC_TARGET)
-all-apps: $(STD_TARGET) $(ASYNC_TARGET) $(LOCK_TARGET) $(ATOMIC_TARGET) $(TEST_TARGET) $(CORRECTNESS_TARGET)
+all-apps: $(STD_TARGET) $(ASYNC_TARGET) $(LOCK_TARGET) $(ATOMIC_TARGET) tests
+
+# Build tests without executing the custom syscall.
+tests: $(TEST_TARGET) $(CORRECTNESS_TARGET) $(INIT_TARGETS)
+test_pes: $(TEST_TARGET)
+test_correctness: $(CORRECTNESS_TARGET)
+test_replica_init: $(TEST_DIR)/test_replica_init_async
+
+# Initialization is independent of PES; run all three compiled variants.
+check-init: $(INIT_TARGETS)
+	@set -e; for t in $(INIT_TARGETS); do \
+	    echo "=== $$t ==="; \
+	    ./$$t --layout-only; \
+	    ./$$t --layout-only --mnist; \
+	    ./$$t --probe; \
+	    ./$$t; \
+	    ./$$t --mnist; \
+	done
 
 # --- LINKING RULES ---
 
@@ -84,44 +103,50 @@ $(LOCK_TARGET): main_numa.o neural_network.o numa_api_lock.o wrappers_lock.o
 $(ATOMIC_TARGET): main_numa.o neural_network.o numa_api_atomic.o wrappers.o
 	$(CC) $(CFLAGS) main_numa.o neural_network.o numa_api_atomic.o wrappers.o -o $(ATOMIC_TARGET) $(NUMA_LDFLAGS)
 
-# 5. Test Suites (FIXED: Uses NUMA_LDFLAGS to resolve __real_* symbols)
-$(TEST_TARGET): test_numa_nn.o numa_api_async.o neural_network.o wrappers.o
-	$(CC) $(CFLAGS) test_numa_nn.o numa_api_async.o neural_network.o wrappers.o -o $(TEST_TARGET) $(NUMA_LDFLAGS)
+# 5. Test suites: existing integration tests use ASYNC as before.
+$(TEST_TARGET): $(TEST_DIR)/test_numa_nn.o numa_api_async.o neural_network.o wrappers.o
+	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
 
-$(CORRECTNESS_TARGET): test_correctness.o numa_api_async.o neural_network.o wrappers.o
-	$(CC) $(CFLAGS) test_correctness.o numa_api_async.o neural_network.o wrappers.o -o $(CORRECTNESS_TARGET) $(NUMA_LDFLAGS)
+$(CORRECTNESS_TARGET): $(TEST_DIR)/test_correctness.o numa_api_async.o neural_network.o wrappers.o
+	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
+
+$(TEST_DIR)/test_replica_init_async: $(TEST_DIR)/test_replica_init.o numa_api_async.o neural_network.o wrappers.o
+	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
+
+$(TEST_DIR)/test_replica_init_atomic: $(TEST_DIR)/test_replica_init.o numa_api_atomic.o neural_network.o wrappers.o
+	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
+
+$(TEST_DIR)/test_replica_init_lock: $(TEST_DIR)/test_replica_init.o numa_api_lock.o neural_network.o wrappers_lock.o
+	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
 
 # --- COMPILATION RULES ---
 
-neural_network.o: neural_network.c
+neural_network.o: neural_network.c neural_network.h activation.h read_data.h
 	$(CC) $(CFLAGS) -c neural_network.c -o neural_network.o
 
-main_std.o: main.c
+main_std.o: main.c neural_network.h
 	$(CC) $(CFLAGS) -c main.c -o main_std.o
 
-main_numa.o: main.c
+main_numa.o: main.c neural_network.h
 	$(CC) $(CFLAGS) -DNUMA_API_ENABLED -c main.c -o main_numa.o
 
-wrappers.o: wrappers.c
+wrappers.o: wrappers.c neural_network.h
 	$(CC) $(CFLAGS) -DNUMA_API_ENABLED -c wrappers.c -o wrappers.o
 
-wrappers_lock.o: wrappers.c
+wrappers_lock.o: wrappers.c neural_network.h
 	$(CC) $(CFLAGS) -DNUMA_API_ENABLED -DSYNC_LOCK -c wrappers.c -o wrappers_lock.o
 
-numa_api_async.o: numa_api.c ipc_lock.h
+numa_api_async.o: numa_api.c ipc_lock.h neural_network.h activation.h
 	$(CC) $(CFLAGS) -DNUMA_API_ENABLED -DSYNC_ASYNC -c numa_api.c -o numa_api_async.o
 
-numa_api_lock.o: numa_api.c ipc_lock.h
+numa_api_lock.o: numa_api.c ipc_lock.h neural_network.h activation.h
 	$(CC) $(CFLAGS) -DNUMA_API_ENABLED -DSYNC_LOCK -c numa_api.c -o numa_api_lock.o
 
-numa_api_atomic.o: numa_api.c ipc_lock.h
+numa_api_atomic.o: numa_api.c ipc_lock.h neural_network.h activation.h
 	$(CC) $(CFLAGS) -DNUMA_API_ENABLED -DATOMIC_UPDATE -c numa_api.c -o numa_api_atomic.o
 
-test_numa_nn.o: test_numa_nn.c
-	$(CC) $(CFLAGS) -DNUMA_API_ENABLED -c test_numa_nn.c -o test_numa_nn.o
-
-test_correctness.o: test_correctness.c
-	$(CC) $(CFLAGS) -DNUMA_API_ENABLED -c test_correctness.c -o test_correctness.o
+$(TEST_DIR)/%.o: $(TEST_DIR)/%.c neural_network.h
+	$(CC) $(CFLAGS) -DNUMA_API_ENABLED -c $< -o $@
 
 # --- KERNEL MODULES MANAGEMENT ---
 
@@ -144,9 +169,17 @@ modules-unload:
 		cd $(USCTM_DIR) && sudo ./unload.sh 2>/dev/null || sudo rmmod the_usctm 2>/dev/null || true; \
 	fi
 
-clean:
-	rm -f $(STD_TARGET) $(ASYNC_TARGET) $(LOCK_TARGET) $(ATOMIC_TARGET) $(TEST_TARGET) $(CORRECTNESS_TARGET) *.o metrics_training.txt
+# Clean userspace without touching the kernel module build trees.
+clean-tests:
+	rm -f $(TEST_TARGET) $(CORRECTNESS_TARGET) $(INIT_TARGETS) $(TEST_DIR)/*.o
+
+clean-userspace: clean-tests
+	rm -f $(STD_TARGET) $(ASYNC_TARGET) $(LOCK_TARGET) $(ATOMIC_TARGET) *.o
+	rm -f test_pes test_correctness test_replica_init test_replica_init_async test_replica_init_atomic test_replica_init_lock
+
+clean: clean-userspace
+	rm -f metrics_training.txt
 	-@if [ -d $(USCTM_DIR) ]; then cd $(USCTM_DIR) && $(MAKE) clean; fi
 	-@if [ -d $(PES_DIR) ]; then cd $(PES_DIR) && $(MAKE) clean; fi
 
-.PHONY: all std async lock atomic all-apps modules-load modules-unload clean
+.PHONY: all std async lock atomic all-apps tests test_pes test_correctness test_replica_init check-init modules-load modules-unload clean clean-tests clean-userspace
