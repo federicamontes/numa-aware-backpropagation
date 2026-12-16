@@ -82,6 +82,7 @@ double randn(void);
 void read_csv_file(double** X, double* y_temp, double** y, char* type);
 void scale_data(double** X, char* type);
 void normalize_data(double** X_train, double** X_test);
+double calc_loss(struct NeuralNet* nn, char* loss);
 
 #ifdef NUMA_API_ENABLED
 void detect_numa_topology(void);

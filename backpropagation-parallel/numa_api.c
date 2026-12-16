@@ -178,12 +178,13 @@ static void update_weights_from_shared(struct NeuralNet* nn, NodeIPCContext* ipc
 }
 
 
+// Compute error signals and accumulate parameter gradients without updating parameters
 void back_propagation_accumulate(struct NeuralNet* nn, char* activation_fun, char* loss) {
     int last = nn->n_layers - 1;
 
     for (int i = 1; i <= nn->n_neurons_per_layer[last]; i++) {
         if (strcmp(loss, "mse") == 0) {
-            nn->delta[last][i] = (nn->out[last][i] - nn->targets[i]) * sigmoid_d(nn->out[last][i]);
+            nn->delta[last][i] = (nn->out[last][i] - nn->targets[i]) * sigmoid_d(nn->in[last][i]);
         } else {
             nn->delta[last][i] = nn->out[last][i] - nn->targets[i];
         }
@@ -197,9 +198,9 @@ void back_propagation_accumulate(struct NeuralNet* nn, char* activation_fun, cha
             }
 
             double grad;
-            if (strcmp(activation_fun, "tanh") == 0)      grad = tanh_d(nn->out[k][i]);
-            else if (strcmp(activation_fun, "relu") == 0) grad = relu_d(nn->out[k][i]);
-            else                                          grad = sigmoid_d(nn->out[k][i]);
+            if (strcmp(activation_fun, "tanh") == 0)      grad = tanh_d(nn->in[k][i]);
+            else if (strcmp(activation_fun, "relu") == 0) grad = relu_d(nn->in[k][i]);
+            else                                          grad = sigmoid_d(nn->in[k][i]);
 
             nn->delta[k][i] = grad * sum;
         }
@@ -215,6 +216,7 @@ void back_propagation_accumulate(struct NeuralNet* nn, char* activation_fun, cha
     }
 }
 
+// Normalize private accumulated gradients, perform optimizer updates and clear accumulators
 void update_weights_batch(struct NeuralNet* nn, double lr, char* opt, int itr, int batch_size) {
     double inv_batch = 1.0 / (double)batch_size;
     int is_adam = (strcmp(opt, "adam") == 0);
@@ -297,6 +299,7 @@ void update_weights_batch(struct NeuralNet* nn, double lr, char* opt, int itr, i
     }
 }
 
+// Execute training over a worker's assigned sample partition
 double* new_model_train(struct NeuralNet* nn, double** X_train, double** y_train, 
                         double* y_train_temp, char* activation_fun, char* loss, 
                         char* opt, double learning_rate, int num_samples_to_train, 
@@ -331,18 +334,7 @@ double* new_model_train(struct NeuralNet* nn, double** X_train, double** y_train
 
             forward_propagation(nn, activation_fun, loss);
 
-            for (int j = 1; j <= n_out_last; j++) {
-                if (strcmp(loss, "mse") == 0) {
-                    loss_val += 0.5 * pow(nn->out[last][j] - nn->targets[j], 2);
-                } else {
-                    // Safe Cross-Entropy: only accumulate when target > 0
-                    if (nn->targets[j] > 0.0) {
-                        double p = nn->out[last][j];
-                        if (p < 1e-15) p = 1e-15;
-                        loss_val -= nn->targets[j] * log(p);
-                    }
-                }
-            }
+            loss_val += calc_loss(nn, loss);
 
             double max_v = (double)INT_MIN;
             int pred = -1;
@@ -459,17 +451,7 @@ double* parallel_training_sync_lock(struct NeuralNet* base_nn, double** X_train,
                     forward_propagation(&local_nn, activation_fun, loss);
 
                     // Compute loss
-                    for (int j = 1; j <= n_out_last; j++) {
-                        if (strcmp(loss, "mse") == 0) {
-                            local_loss += 0.5 * pow(local_nn.out[last][j] - local_nn.targets[j], 2);
-                        } else {
-                            if (local_nn.targets[j] > 0.0) {
-                                double p = local_nn.out[last][j];
-                                if (p < 1e-15) p = 1e-15;
-                                local_loss -= local_nn.targets[j] * log(p);
-                            }
-                        }
-                    }
+                    local_loss += calc_loss(&local_nn, loss);
 
                     // Compute argmax prediction
                     double max_v = (double)INT_MIN;
@@ -539,6 +521,8 @@ double* parallel_training_sync_lock(struct NeuralNet* base_nn, double** X_train,
 }
 
 
+
+// Parallel training Coordinate ASYNC and ATOMIC worker execution (not lock)
 double* parallel_training(struct NeuralNet* base_nn, double** X_train, double** y_train, 
                          double* y_train_temp, char* activation_fun, char* loss, 
                          char* opt, double learning_rate, int total_samples, 

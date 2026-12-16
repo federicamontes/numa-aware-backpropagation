@@ -111,6 +111,7 @@ void free_NN(NeuralNet* nn) {
     free(nn);
 }
 
+// Initialize standard weights, biases and Adam states
 void init_nn(struct NeuralNet* nn){
     for(int k=0;k<nn->n_layers-1;k++){
         int n_in  = nn->n_neurons_per_layer[k] + 1;
@@ -147,6 +148,7 @@ void shuffle(int* arr, size_t n){
     }
 }
 
+// Compute weighted sums and layer activations
 void forward_propagation(struct NeuralNet* nn, char* activation_fun, char* loss){
     for(int i=0;i<nn->n_layers;i++){
         for(int j=0;j<nn->n_neurons_per_layer[i]+1;j++){
@@ -182,7 +184,7 @@ void forward_propagation(struct NeuralNet* nn, char* activation_fun, char* loss)
                     deno += exp(nn->in[k][j] - max_val);
                 }
                 for(int j=1; j<=nn->n_neurons_per_layer[k]; j++){
-                    nn->out[k][j] = exp(nn->in[k][j] - max_val) / (deno + 1e-15);
+                    nn->out[k][j] = exp(nn->in[k][j] - max_val) / deno;
                 }
             }
         } else{
@@ -204,32 +206,65 @@ void forward_propagation(struct NeuralNet* nn, char* activation_fun, char* loss)
     }
 }
 
-double calc_loss(struct NeuralNet* nn, char* loss){
-    double loss_val = 0.0;
-    int last_layer = nn->n_layers-1;
+//Compute scalar loss from cached outputs and targets
+double calc_loss(struct NeuralNet* nn, char* loss) {
 
-    for(int i=1; i<=nn->n_neurons_per_layer[last_layer]; i++){
-        if(strcmp(loss, "mse") == 0){
-            loss_val += (0.5)*(nn->out[last_layer][i] - nn->targets[i]) * (nn->out[last_layer][i] - nn->targets[i]);
+    double loss_val = 0.0;
+    int last_layer = nn->n_layers - 1;
+    int n_out = nn->n_neurons_per_layer[last_layer];
+
+    if (strcmp(loss, "mse") == 0) {
+
+        for (int i = 1; i <= n_out; i++) {
+            loss_val +=
+                0.5 *
+                (nn->out[last_layer][i] - nn->targets[i]) *
+                (nn->out[last_layer][i] - nn->targets[i]);
         }
-        else if(strcmp(loss, "ce") == 0){
-            // Guard: only accumulate loss where target > 0 to eliminate 0 * -inf = NaN
+
+    } else if (strcmp(loss, "ce") == 0) {
+
+        // Cross-entropy from cached logits, not clipped probabilities.
+        const double* z = nn->in[last_layer];
+
+        int max_idx = 1;
+
+        for (int i = 2; i <= n_out; i++) {
+            if (z[i] > z[max_idx])
+                max_idx = i;
+        }
+
+        // Separate one exp(0) term so log1p retains small positive losses.
+        double sum_other = 0.0;
+
+        for (int i = 1; i <= n_out; i++) {
+            if (i != max_idx)
+                sum_other += exp(z[i] - z[max_idx]);
+        }
+
+        double log_deno = log1p(sum_other);
+
+        for (int i = 1; i <= n_out; i++) {
+
             if (nn->targets[i] > 0.0) {
-                double p = nn->out[last_layer][i];
-                if (p < 1e-15) p = 1e-15;
-                loss_val -= nn->targets[i] * log(p);
+
+                loss_val += nn->targets[i] *
+                    ((z[max_idx] - z[i]) + log_deno);
             }
         }
     }
+
     return loss_val;
 }
 
+
+// Compute error outputs and perform a per-sample optimizer update
 void back_propagation(struct NeuralNet* nn, char* activation_fun, double learning_rate, char* loss, char* opt, int itr){
     int last_layer = nn->n_layers-1;
 
     for(int i=1;i<nn->n_neurons_per_layer[last_layer]+1;i++){
         if(strcmp(loss, "mse") == 0){
-            double grad = sigmoid_d(nn->out[last_layer][i]);
+            double grad = sigmoid_d(nn->in[last_layer][i]);
             nn->delta[last_layer][i] = grad*(nn->out[last_layer][i] - nn->targets[i]);
         }
         else if(strcmp(loss, "ce") == 0){
@@ -245,10 +280,10 @@ void back_propagation(struct NeuralNet* nn, char* activation_fun, double learnin
             }
 
             double grad;
-            if(strcmp(activation_fun, "sigmoid") == 0)      grad = sigmoid_d(nn->out[k][i]);
-            else if(strcmp(activation_fun, "tanh") == 0) grad = tanh_d(nn->out[k][i]);
-            else if(strcmp(activation_fun, "relu") == 0) grad = relu_d(nn->out[k][i]);
-            else                                          grad = sigmoid_d(nn->out[k][i]);
+            if(strcmp(activation_fun, "sigmoid") == 0)      grad = sigmoid_d(nn->in[k][i]);
+            else if(strcmp(activation_fun, "tanh") == 0) grad = tanh_d(nn->in[k][i]);
+            else if(strcmp(activation_fun, "relu") == 0) grad = relu_d(nn->in[k][i]);
+            else                                          grad = sigmoid_d(nn->in[k][i]);
 
             nn->delta[k][i] = grad * sum;
         }
@@ -291,6 +326,8 @@ void back_propagation(struct NeuralNet* nn, char* activation_fun, double learnin
     }
 }
 
+
+// Execute one standard sequential training epoch
 double* model_train(struct NeuralNet* nn, double** X_train, double** y_train, double* y_train_temp, 
                     char* activation_fun, char* loss, char* opt, double learning_rate,
                     int num_samples_to_train, int itr){
@@ -340,6 +377,8 @@ double* model_train(struct NeuralNet* nn, double** X_train, double** y_train, do
     return metrics;
 }
 
+
+// Evaluate the current model without updating trainable parameters
 double* model_test(struct NeuralNet* nn, double** X_test, double** y_test, double* y_test_temp, char* activation_fun, char* loss){
     int correct = 0;
     double loss_val = 0.0;
@@ -360,12 +399,19 @@ double* model_test(struct NeuralNet* nn, double** X_test, double** y_test, doubl
         loss_val += calc_loss(nn, loss);
 
         if (i == 0) {
+
             printf("[DEBUG-TEST-FP] First Sample Probabilities (Scientific):\n  ");
-            for (int j = 1; j <= 10; j++) printf("%.2e ", nn->out[last_layer][j]);
+
+            for (int j = 1; j <= nn->n_neurons_per_layer[last_layer]; j++)
+                printf("%.2e ", nn->out[last_layer][j]);
+
             printf("\n");
 
             printf("[DEBUG-TEST-FP] First Sample Raw Logits (z):\n  ");
-            for (int j = 1; j <= 10; j++) printf("%6.2f ", nn->in[last_layer][j]);
+
+            for (int j = 1; j <= nn->n_neurons_per_layer[last_layer]; j++)
+                printf("%6.2f ", nn->in[last_layer][j]);
+
             printf("\n");
         }
             

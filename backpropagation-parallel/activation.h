@@ -4,9 +4,15 @@
 
 
 // Sigmoid activation function
-static inline double sigmoid(double x){
-    double ans = (double)1/(double)(1 + exp(-x));
-    return ans;
+static inline double sigmoid(double x) {
+
+    if (x >= 0.0) {
+        return 1.0 / (1.0 + exp(-x));
+    }
+
+    double e = exp(x);
+
+    return e / (1.0 + e);
 }
 
 
