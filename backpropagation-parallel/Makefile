@@ -14,6 +14,7 @@ ATOMIC_TARGET      = nn_app_numa_atomic
 TEST_DIR           = tests
 TEST_TARGET        = $(TEST_DIR)/test_pes
 CORRECTNESS_TARGET = $(TEST_DIR)/test_correctness
+FOOTPRINT_TARGETS  = $(addprefix $(TEST_DIR)/test_slab_footprint_,async atomic lock)
 INIT_TARGETS       = $(addprefix $(TEST_DIR)/test_replica_init_,async atomic lock)
 
 # Linker wrap flags for NUMA memory remapping
@@ -69,10 +70,17 @@ atomic: $(ATOMIC_TARGET)
 all-apps: $(STD_TARGET) $(ASYNC_TARGET) $(LOCK_TARGET) $(ATOMIC_TARGET) tests
 
 # Build tests without executing the custom syscall.
-tests: $(TEST_TARGET) $(CORRECTNESS_TARGET) $(INIT_TARGETS)
+tests: $(TEST_TARGET) $(CORRECTNESS_TARGET) $(INIT_TARGETS) $(FOOTPRINT_TARGETS)
 test_pes: $(TEST_TARGET)
 test_correctness: $(CORRECTNESS_TARGET)
 test_replica_init: $(TEST_DIR)/test_replica_init_async
+
+test_slab_footprint: $(TEST_DIR)/test_slab_footprint_async
+
+check-footprint: $(FOOTPRINT_TARGETS)
+	@set -e; for t in $(FOOTPRINT_TARGETS); do \
+	    echo "=== $$t ==="; ./$$t; \
+	done
 
 # Initialization is independent of PES; run all three compiled variants.
 check-init: $(INIT_TARGETS)
@@ -117,6 +125,15 @@ $(TEST_DIR)/test_replica_init_atomic: $(TEST_DIR)/test_replica_init.o numa_api_a
 	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
 
 $(TEST_DIR)/test_replica_init_lock: $(TEST_DIR)/test_replica_init.o numa_api_lock.o neural_network.o wrappers_lock.o
+	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
+
+$(TEST_DIR)/test_slab_footprint_async: $(TEST_DIR)/test_slab_footprint.o numa_api_async.o neural_network.o wrappers.o
+	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
+
+$(TEST_DIR)/test_slab_footprint_atomic: $(TEST_DIR)/test_slab_footprint.o numa_api_atomic.o neural_network.o wrappers.o
+	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
+
+$(TEST_DIR)/test_slab_footprint_lock: $(TEST_DIR)/test_slab_footprint.o numa_api_lock.o neural_network.o wrappers_lock.o
 	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
 
 # --- COMPILATION RULES ---
@@ -171,7 +188,7 @@ modules-unload:
 
 # Clean userspace without touching the kernel module build trees.
 clean-tests:
-	rm -f $(TEST_TARGET) $(CORRECTNESS_TARGET) $(INIT_TARGETS) $(TEST_DIR)/*.o
+	rm -f $(TEST_TARGET) $(CORRECTNESS_TARGET) $(INIT_TARGETS) $(FOOTPRINT_TARGETS) $(TEST_DIR)/*.o
 
 clean-userspace: clean-tests
 	rm -f $(STD_TARGET) $(ASYNC_TARGET) $(LOCK_TARGET) $(ATOMIC_TARGET) *.o
@@ -182,4 +199,4 @@ clean: clean-userspace
 	-@if [ -d $(USCTM_DIR) ]; then cd $(USCTM_DIR) && $(MAKE) clean; fi
 	-@if [ -d $(PES_DIR) ]; then cd $(PES_DIR) && $(MAKE) clean; fi
 
-.PHONY: all std async lock atomic all-apps tests test_pes test_correctness test_replica_init check-init modules-load modules-unload clean clean-tests clean-userspace
+.PHONY: all std async lock atomic all-apps tests test_pes test_correctness test_replica_init check-init test_slab_footprint check-footprint modules-load modules-unload clean clean-tests clean-userspace

@@ -1,4 +1,3 @@
-#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -6,7 +5,6 @@
 #include <string.h>
 
 #include "neural_network.h"
-#include "activation.h"
 
 #define TOLERANCE 1e-12
 
@@ -25,7 +23,7 @@ extern void __real_forward_propagation(struct NeuralNet* nn, char* activation_fu
 
 static inline bool check_parity(double a, double b, const char* name, int layer, int i, int j) {
     double diff = fabs(a - b);
-    if (diff > TOLERANCE) {
+    if (!isfinite(a) || !isfinite(b) || diff > TOLERANCE) {
         printf("  [MISMATCH] %s at Layer %d [%d][%d]: Standard=%.15e, NUMA=%.15e (Diff=%.15e)\n",
                name, layer, i, j, a, b, diff);
         return false;
@@ -43,14 +41,29 @@ int main() {
     num_numa_nodes = 1;
 
     // 1. Standard Baseline Model (Heap Malloc)
-    struct NeuralNet* std_nn = STD_NEWNET(n_layers, neurons);
-    init_process_working_buffers(std_nn); // Allocate working buffers (dw, db, in, out, delta)
+    struct NeuralNet* std_storage = STD_NEWNET(n_layers, neurons);
+    // Keep the heap model's original workspace owned by STD_FREE_NN.
+    // Allocate the test-specific private buffers in a separate stack descriptor.
+    struct NeuralNet std_view = {0};
+    std_view.n_layers = std_storage->n_layers;
+    std_view.n_neurons_per_layer = std_storage->n_neurons_per_layer;
+    std_view.w = std_storage->w;
+    std_view.b = std_storage->b;
+    std_view.momentum_w = std_storage->momentum_w;
+    std_view.momentum2_w = std_storage->momentum2_w;
+    std_view.momentum_b = std_storage->momentum_b;
+    std_view.momentum2_b = std_storage->momentum2_b;
+    struct NeuralNet* std_nn = &std_view;
+    init_process_working_buffers(std_nn);
 
-    // 2. NUMA Engine Model (2MB HugeTLB mmap layout)
+    // 2. NUMA Engine Model (2 MiB PMD-aligned mmap layout)
     struct NeuralNet* numa_nn = setup_numa_model(n_layers, neurons);
-    activate_numa_view(0, numa_nn, global_aligned_slab_size);
+    if (!numa_nn || activate_numa_view(0, numa_nn, global_aligned_slab_size) < 0) {
+        fprintf(stderr, "FAIL canonical view setup\n");
+        return EXIT_FAILURE;
+    }
 
-    struct NeuralNet local_numa;
+    struct NeuralNet local_numa = {0};
     local_numa.magic_test_value    = numa_nn->magic_test_value;
     local_numa.n_layers            = numa_nn->n_layers;
     local_numa.n_neurons_per_layer = numa_nn->n_neurons_per_layer;
@@ -67,11 +80,12 @@ int main() {
     // -------------------------------------------------------------------------
     printf("[TEST 1] Verifying Memory Layout Separation...\n");
     bool layout_ok = true;
-    if ((uintptr_t)local_numa.w < 0x1000000000) {
+    if ((uintptr_t)local_numa.w < (uintptr_t)numa_nn ||
+        (uintptr_t)local_numa.w >= (uintptr_t)numa_nn + global_aligned_slab_size) {
         printf("  [FAIL] NUMA weights are not in the 2MB mmap region!\n");
         layout_ok = false;
     }
-    if ((uintptr_t)local_numa.out >= 0x1000000000 && (uintptr_t)local_numa.out < 0x1000000000 + global_mmap_total_size) {
+    if ((uintptr_t)local_numa.out >= (uintptr_t)numa_nn && (uintptr_t)local_numa.out < (uintptr_t)numa_nn + global_mmap_total_size) {
         printf("  [FAIL] Working buffer 'out' is inside shared slab (must be process-private)!\n");
         layout_ok = false;
     }
@@ -80,7 +94,7 @@ int main() {
     // -------------------------------------------------------------------------
     // TEST 2: Deterministic Initialization
     // -------------------------------------------------------------------------
-    printf("[TEST 2] Deterministic Weight & Bias Initialization...\n");
+    printf("[TEST 2] Controlled Weight & Bias Fixture (overwrites initial values)...\n");
     seed = 42;
     for (int k = 0; k < n_layers - 1; k++) {
         int n_in  = neurons[k] + 1;
@@ -137,7 +151,7 @@ int main() {
             if (!check_parity(std_nn->out[k][j], local_numa.out[k][j], "out", k, j, 0)) fp_passed = false;
         }
     }
-    printf("  -> Forward Propagation: %s\n", fp_passed ? "PASS (Exact Match)" : "FAIL");
+    printf("  -> Forward Propagation: %s\n", fp_passed ? "PASS (within tolerance)" : "FAIL");
 
     // -------------------------------------------------------------------------
     // TEST 4: Backpropagation & Gradient Accumulation Parity
@@ -160,7 +174,7 @@ int main() {
             }
         }
     }
-    printf("  -> Gradient Accumulation: %s\n", bp_passed ? "PASS (Exact Match)" : "FAIL");
+    printf("  -> Gradient Accumulation: %s\n", bp_passed ? "PASS (within tolerance)" : "FAIL");
 
     // -------------------------------------------------------------------------
     // TEST 5: Parameter Update Step (SGD, Batch Size = 1)
@@ -221,12 +235,12 @@ int main() {
         for (int j = 1; j <= neurons[k + 1]; j++) {
             double diff_b = fabs(std_nn->b[k][j] - local_numa.b[k][j]);
             if (diff_b > max_adam_diff) max_adam_diff = diff_b;
-            if (diff_b > TOLERANCE) adam_passed = false;
+            if (!check_parity(std_nn->b[k][j], local_numa.b[k][j], "adam bias", k, j, 0)) adam_passed = false;
 
             for (int i = 1; i <= neurons[k]; i++) {
                 double diff_w = fabs(std_nn->w[k][i][j] - local_numa.w[k][i][j]);
                 if (diff_w > max_adam_diff) max_adam_diff = diff_w;
-                if (diff_w > TOLERANCE) adam_passed = false;
+                if (!check_parity(std_nn->w[k][i][j], local_numa.w[k][i][j], "adam weight", k, i, j)) adam_passed = false;
             }
         }
     }
@@ -238,14 +252,15 @@ int main() {
     printf("====================================================================\n");
     bool all_passed = layout_ok && fp_passed && bp_passed && sgd_passed && adam_passed;
     if (all_passed) {
-        printf(">>> FINAL RESULT: 100%% BIT-FOR-BIT MATHEMATICAL PARITY CONFIRMED <<<\n");
+        printf(">>> FINAL RESULT: CONTROLLED NUMERICAL PARITY WITHIN TOLERANCE <<<\n");
     } else {
         printf(">>> FINAL RESULT: DIVERGENCE DETECTED <<<\n");
     }
     printf("====================================================================\n");
 
     free_process_working_buffers(&local_numa);
-    STD_FREE_NN(std_nn);
+    free_process_working_buffers(std_nn);
+    STD_FREE_NN(std_storage);
     unmap_nn();
 
     return all_passed ? 0 : 1;

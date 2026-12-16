@@ -1,4 +1,3 @@
-#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -6,7 +5,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
-#include <numa.h>
+#include <errno.h>
 #include "neural_network.h"
 
 typedef struct {
@@ -27,15 +26,18 @@ int main(int argc, char* argv[]) {
     if (argc > 1) nodes_to_test = atoi(argv[1]);
     if (argc > 2) workers_to_test = atoi(argv[2]);
 
+    if (nodes_to_test < 1 || workers_to_test < 1) {
+        fprintf(stderr, "Usage: %s [positive slab count] [positive worker count]\n", argv[0]);
+        return EXIT_FAILURE;
+    }
     num_numa_nodes = nodes_to_test;
 
     printf("====================================================================\n");
     printf("     NUMA Memory-View Sharing & Process Isolation Test Suite         \n");
     printf("====================================================================\n");
-    printf("Physical NUMA Slabs: %d (Exactly %.2f MB)\n", 
-           num_numa_nodes, (double)(num_numa_nodes * 2097152) / (1024.0 * 1024.0));
-    printf("Total Workers:       %d (%d workers per NUMA node)\n", 
-           workers_to_test, workers_to_test / num_numa_nodes);
+    printf("Requested logical slabs: %d (%.2f MiB)\n", 
+           num_numa_nodes, (double)num_numa_nodes * PDE_ALIGN_SIZE / (1024.0 * 1024.0));
+    printf("Total Workers:       %d\n", workers_to_test);
 
     int n_layers = 3;
     int neurons[] = {784, 64, 10};
@@ -47,6 +49,11 @@ int main(int argc, char* argv[]) {
     }
 
     size_t slab_size = global_aligned_slab_size;
+    if (num_numa_nodes != nodes_to_test || slab_size != PDE_ALIGN_SIZE) {
+        fprintf(stderr, "FAIL requested slab count/stride differs from actual allocation\n");
+        unmap_nn();
+        return EXIT_FAILURE;
+    }
     printf("[PARENT] Virtual Base:      %p\n", (void*)base_nn);
     printf("[PARENT] Total Shared Mmap: %zu bytes (%.2f MB)\n", 
            global_mmap_total_size, (double)global_mmap_total_size / (1024.0 * 1024.0));
@@ -55,11 +62,20 @@ int main(int argc, char* argv[]) {
     WorkerReport* reports = mmap(NULL, workers_to_test * sizeof(WorkerReport),
                                  PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 
+    if (reports == MAP_FAILED) {
+        perror("mmap reports");
+        unmap_nn();
+        return EXIT_FAILURE;
+    }
+    int launched = 0;
+    bool all_passed = true;
+    fflush(NULL);
     for (int rank = 0; rank < workers_to_test; rank++) {
         pid_t pid = fork();
         if (pid < 0) {
             perror("fork failed");
-            exit(EXIT_FAILURE);
+            all_passed = false;
+            break;
         }
 
         if (pid == 0) {
@@ -77,7 +93,7 @@ int main(int argc, char* argv[]) {
             }
 
             // 2. Setup transparent single-struct view
-            struct NeuralNet local_nn;
+            struct NeuralNet local_nn = {0};
             local_nn.magic_test_value    = base_nn->magic_test_value;
             local_nn.n_layers            = base_nn->n_layers;
             local_nn.n_neurons_per_layer = base_nn->n_neurons_per_layer;
@@ -108,10 +124,22 @@ int main(int argc, char* argv[]) {
             free_process_working_buffers(&local_nn);
             exit(0);
         }
+        ++launched;
     }
 
-    for (int i = 0; i < workers_to_test; i++) {
-        wait(NULL);
+    for (int i = 0; i < launched; i++) {
+        int status;
+        pid_t waited;
+        do { waited = wait(&status); } while (waited < 0 && errno == EINTR);
+        if (waited < 0) {
+            perror("wait");
+            all_passed = false;
+        } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            if (WIFSIGNALED(status))
+                fprintf(stderr, "FAIL child %ld terminated by signal %d\n", (long)waited, WTERMSIG(status));
+            else fprintf(stderr, "FAIL child %ld unsuccessful\n", (long)waited);
+            all_passed = false;
+        }
     }
 
     printf("\n====================================================================\n");
@@ -119,8 +147,6 @@ int main(int argc, char* argv[]) {
     printf("====================================================================\n");
     printf(" Rank | Node | Shared Canary (Expected) | Private Write (Expected) | Status \n");
     printf("------+------+--------------------------+--------------------------+--------\n");
-
-    bool all_passed = true;
 
     for (int r = 0; r < workers_to_test; r++) {
         bool canary_ok = (fabs(reports[r].canary_read - reports[r].expected_canary) < 1e-4);
@@ -140,7 +166,7 @@ int main(int argc, char* argv[]) {
 
     printf("====================================================================\n");
     if (all_passed) {
-        printf(">>> SUITE RESULT: SUCCESS (%d NUMA Slabs, %d Workers Isolated) <<<\n", 
+        printf(">>> SUITE RESULT: SUCCESS (%d logical slabs, %d workers; observed canary/workspace checks) <<<\n", 
                nodes_to_test, workers_to_test);
     } else {
         printf(">>> SUITE RESULT: FAILED <<<\n");

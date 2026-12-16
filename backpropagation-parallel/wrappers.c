@@ -38,24 +38,27 @@ struct NeuralNet* __wrap_newNet(int n_layers, int n_neurons_per_layer[]) {
     if (env_w) nproc = atoi(env_w);
 
     size_t raw_slab_size = calculate_shared_slab_size(n_layers, n_neurons_per_layer);
-    size_t aligned_slab_size = ALIGN_PAGE(raw_slab_size);
+    /* Validate and allocate before printing a supported mapping. */
+    NeuralNet *nn = setup_numa_model(n_layers, n_neurons_per_layer);
+    size_t aligned_slab_size = global_aligned_slab_size;
 
     // Prints exact discovered hardware count automatically
     printf("==================================================\n");
     printf("        NUMA-Aware Engine Initialization          \n");
     printf("==================================================\n");
-    printf("Architecture:          [%d] -> [%d] -> [%d] -> [%d]\n", 
-           n_neurons_per_layer[0], n_neurons_per_layer[1], 
-           n_neurons_per_layer[2], n_neurons_per_layer[3]);
+    printf("Architecture:          ");
+    for (int i = 0; i < n_layers; ++i)
+        printf("%s[%d]", i ? " -> " : "", n_neurons_per_layer[i]);
+    printf("\n");
     printf("NUMA Sockets / Slabs:  %d\n", num_numa_nodes);
     printf("Parallel Workers:      %d\n", nproc);
     printf("Mini-Batch Size:       %d\n", batch_size);
-    printf("Raw Shared Footprint:  %.3f MB\n", (double)raw_slab_size / (1024.0 * 1024.0));
-    printf("Aligned 2MB Slab:      %.3f MB\n", (double)aligned_slab_size / (1024.0 * 1024.0));
-    printf("Total Mmap Allocation: %.3f MB\n", (double)(aligned_slab_size * num_numa_nodes) / (1024.0 * 1024.0));
+    printf("Raw Shared Footprint:  %.3f MiB\n", (double)raw_slab_size / (1024.0 * 1024.0));
+    printf("Aligned 2MB Slab:      %.3f MiB\n", (double)aligned_slab_size / (1024.0 * 1024.0));
+    printf("Total Mmap Allocation: %.3f MiB\n", (double)global_mmap_total_size / (1024.0 * 1024.0));
     printf("==================================================\n\n");
 
-    return setup_numa_model(n_layers, n_neurons_per_layer);
+    return nn;
 }
 
 void __wrap_init_nn(struct NeuralNet* nn) {
