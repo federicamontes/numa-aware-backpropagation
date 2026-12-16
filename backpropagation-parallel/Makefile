@@ -13,6 +13,7 @@ LOCK_TARGET        = nn_app_numa_lock
 ATOMIC_TARGET      = nn_app_numa_atomic
 TEST_DIR           = tests
 PLACEMENT_TARGET   = $(TEST_DIR)/test_numa_placement
+LIFECYCLE_TARGETS  = $(addprefix $(TEST_DIR)/test_memory_lifecycle_,async atomic lock)
 TOPOLOGY_TARGET    = $(TEST_DIR)/test_numa_topology
 PLACEMENT_ARGS     ?=
 TEST_TARGET        = $(TEST_DIR)/test_pes
@@ -73,7 +74,7 @@ atomic: $(ATOMIC_TARGET)
 all-apps: $(STD_TARGET) $(ASYNC_TARGET) $(LOCK_TARGET) $(ATOMIC_TARGET) tests
 
 # Build tests without executing the custom syscall.
-tests: $(TEST_TARGET) $(CORRECTNESS_TARGET) $(INIT_TARGETS) $(FOOTPRINT_TARGETS) $(PLACEMENT_TARGET) $(TOPOLOGY_TARGET)
+tests: $(TEST_TARGET) $(CORRECTNESS_TARGET) $(INIT_TARGETS) $(FOOTPRINT_TARGETS) $(PLACEMENT_TARGET) $(TOPOLOGY_TARGET) $(LIFECYCLE_TARGETS)
 test_pes: $(TEST_TARGET)
 test_correctness: $(CORRECTNESS_TARGET)
 test_replica_init: $(TEST_DIR)/test_replica_init_async
@@ -107,6 +108,17 @@ check-init: $(INIT_TARGETS)
 	    ./$$t; \
 	    ./$$t --mnist; \
 	done
+
+# Lifecycle is userspace-only by default. PES is explicitly opt-in.
+test_memory_lifecycle: $(TEST_DIR)/test_memory_lifecycle_async
+
+check-lifecycle: $(LIFECYCLE_TARGETS)
+	@set -e; for t in $(LIFECYCLE_TARGETS); do \
+	    echo "=== $$t ==="; ./$$t; \
+	done
+
+check-pointers: $(TEST_DIR)/test_memory_lifecycle_async
+	./$(TEST_DIR)/test_memory_lifecycle_async --pes
 
 # --- LINKING RULES ---
 
@@ -157,6 +169,15 @@ $(PLACEMENT_TARGET): $(TEST_DIR)/test_numa_placement.o numa_api_async.o neural_n
 # Fault injection is linked ONLY into the topology test.
 $(TOPOLOGY_TARGET): $(TEST_DIR)/test_numa_topology.o numa_api_async.o neural_network.o wrappers.o
 	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS) -Wl,--wrap=mbind -Wl,--wrap=numa_max_node -Wl,--wrap=numa_num_configured_nodes
+
+$(TEST_DIR)/test_memory_lifecycle_async: $(TEST_DIR)/test_memory_lifecycle.o numa_api_async.o neural_network.o wrappers.o
+	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS) -Wl,--wrap=munmap
+
+$(TEST_DIR)/test_memory_lifecycle_atomic: $(TEST_DIR)/test_memory_lifecycle.o numa_api_atomic.o neural_network.o wrappers.o
+	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS) -Wl,--wrap=munmap
+
+$(TEST_DIR)/test_memory_lifecycle_lock: $(TEST_DIR)/test_memory_lifecycle.o numa_api_lock.o neural_network.o wrappers_lock.o
+	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS) -Wl,--wrap=munmap
 
 # --- COMPILATION RULES ---
 
@@ -210,7 +231,7 @@ modules-unload:
 
 # Clean userspace without touching the kernel module build trees.
 clean-tests:
-	rm -f $(TEST_TARGET) $(CORRECTNESS_TARGET) $(INIT_TARGETS) $(FOOTPRINT_TARGETS) $(PLACEMENT_TARGET) $(TOPOLOGY_TARGET) $(TEST_DIR)/*.o
+	rm -f $(TEST_TARGET) $(CORRECTNESS_TARGET) $(INIT_TARGETS) $(FOOTPRINT_TARGETS) $(PLACEMENT_TARGET) $(TOPOLOGY_TARGET) $(LIFECYCLE_TARGETS) $(TEST_DIR)/*.o
 
 clean-userspace: clean-tests
 	rm -f $(STD_TARGET) $(ASYNC_TARGET) $(LOCK_TARGET) $(ATOMIC_TARGET) *.o
@@ -221,4 +242,4 @@ clean: clean-userspace
 	-@if [ -d $(USCTM_DIR) ]; then cd $(USCTM_DIR) && $(MAKE) clean; fi
 	-@if [ -d $(PES_DIR) ]; then cd $(PES_DIR) && $(MAKE) clean; fi
 
-.PHONY: all std async lock atomic all-apps tests test_pes test_correctness test_replica_init check-init test_slab_footprint check-footprint test_numa_placement check-placement test_numa_topology check-topology modules-load modules-unload clean clean-tests clean-userspace
+.PHONY: all std async lock atomic all-apps tests test_pes test_correctness test_replica_init check-init test_slab_footprint check-footprint test_numa_placement check-placement test_numa_topology check-topology test_memory_lifecycle check-lifecycle check-pointers modules-load modules-unload clean clean-tests clean-userspace

@@ -30,6 +30,10 @@ size_t global_mmap_total_size = 0;
 size_t global_aligned_slab_size = 0;
 int num_numa_nodes = 1;
 
+/* Master-only evaluation workspace; never store heap pointers in a slab. */
+static NeuralNet master_test_view;
+static bool master_test_buffers_allocated = false;
+
 #define DEBUG if(0)
 #define PES 156
 
@@ -450,6 +454,8 @@ void* mmap_alloc(size_t size) {
 }
 
 NeuralNet* newNetSharedAlloc(int n_layers, int n_neurons_per_layer[], size_t aligned_slab_size) {
+    if (global_mmap_start != NULL)
+        slab_fail("a shared model is already allocated");
     size_t raw_size = calculate_shared_slab_size(n_layers, n_neurons_per_layer);
     require_single_pmd(raw_size);
     if (aligned_slab_size != (size_t)PDE_ALIGN_SIZE)
@@ -457,6 +463,10 @@ NeuralNet* newNetSharedAlloc(int n_layers, int n_neurons_per_layer[], size_t ali
     if (num_numa_nodes <= 0) slab_fail("invalid replica count");
     if (sysconf(_SC_PAGESIZE) != PAGE_SIZE)
         slab_fail("unsupported base page size");
+    /* The current PES module indexes a single 512-entry PMD directory. */
+    size_t first_pmd = ((uintptr_t)base_address / PDE_ALIGN_SIZE) % 512;
+    if ((size_t)num_numa_nodes > 512 - first_pmd)
+        slab_fail("replica range crosses PES page-directory boundary");
     size_t total_map_size = slab_mul((size_t)num_numa_nodes, aligned_slab_size);
     if (total_map_size > (size_t)PTRDIFF_MAX ||
         total_map_size > UINTPTR_MAX - (uintptr_t)base_address)
@@ -561,15 +571,36 @@ NeuralNet* newNetSharedAlloc(int n_layers, int n_neurons_per_layer[], size_t ali
     return (struct NeuralNet*)mmap_block;
 }
 
-void unmap_nn(void) {
-    if (global_mmap_start != NULL) {
-        if (munmap(global_mmap_start, global_mmap_total_size) < 0) {
-            perror("munmap failed");
-        } else {
-            printf("[NUMA] Memory unmapped successfully.\n");
-            global_mmap_start = NULL;
-        }
+/* Internal bridge for the linker wrapper, not part of the public NN API.
+ * Call only in the unswitched master, after workers have been joined. */
+NeuralNet* get_master_test_view(NeuralNet *nn) {
+    if (!nn || nn != global_mmap_start)
+        slab_fail("evaluation requires the active canonical model");
+    if (!master_test_buffers_allocated) {
+        master_test_view = *nn;
+        init_process_working_buffers(&master_test_view);
+        master_test_buffers_allocated = true;
     }
+    return &master_test_view;
+}
+
+void unmap_nn(void) {
+    if (global_mmap_start == NULL) return;
+
+    /* The dimensions required by free_process_working_buffers are still mapped. */
+    if (master_test_buffers_allocated) {
+        free_process_working_buffers(&master_test_view);
+        memset(&master_test_view, 0, sizeof(master_test_view));
+        master_test_buffers_allocated = false;
+    }
+    if (munmap(global_mmap_start, global_mmap_total_size) < 0) {
+        perror("[NUMA-ALLOC] munmap failed");
+        exit(EXIT_FAILURE);
+    }
+    global_mmap_start = NULL;
+    global_mmap_total_size = 0;
+    global_aligned_slab_size = 0;
+    printf("[NUMA] Memory unmapped successfully.\n");
 }
 
 void init_nn_shared(struct NeuralNet* nn) {
@@ -672,12 +703,19 @@ void free_process_working_buffers(struct NeuralNet* nn) {
 }
 
 int activate_numa_view(int numa_node_id, void* base_ptr, size_t base_nn_size) {
-    if (base_ptr == NULL || (uintptr_t)base_ptr % PDE_ALIGN_SIZE != 0) {
-        fprintf(stderr, "[NUMA-ACTIVATE] Invalid base address %p\n", base_ptr);
+    if (!base_ptr || base_ptr != global_mmap_start ||
+        (uintptr_t)base_ptr % PDE_ALIGN_SIZE != 0 ||
+        base_nn_size != (size_t)PDE_ALIGN_SIZE ||
+        base_nn_size != global_aligned_slab_size ||
+        global_mmap_total_size % base_nn_size != 0 ||
+        numa_node_id < 0 ||
+        (size_t)numa_node_id >= global_mmap_total_size / base_nn_size ||
+        (size_t)numa_node_id >= 512 - ((uintptr_t)base_ptr / PDE_ALIGN_SIZE) % 512) {
+        fprintf(stderr, "[NUMA-ACTIVATE] Invalid mapping, replica index or stride\n");
         return -1;
     }
 
-    int pde_index_target = (numa_node_id * (int)base_nn_size) / PDE_ALIGN_SIZE;
+    int pde_index_target = numa_node_id;
 
     // Node 0 already maps to physical frame 0 by default mmap
     if (pde_index_target == 0) {
