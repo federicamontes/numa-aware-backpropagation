@@ -13,6 +13,7 @@ LOCK_TARGET        = nn_app_numa_lock
 ATOMIC_TARGET      = nn_app_numa_atomic
 TEST_DIR           = tests
 PLACEMENT_TARGET   = $(TEST_DIR)/test_numa_placement
+TOPOLOGY_TARGET    = $(TEST_DIR)/test_numa_topology
 PLACEMENT_ARGS     ?=
 TEST_TARGET        = $(TEST_DIR)/test_pes
 CORRECTNESS_TARGET = $(TEST_DIR)/test_correctness
@@ -72,7 +73,7 @@ atomic: $(ATOMIC_TARGET)
 all-apps: $(STD_TARGET) $(ASYNC_TARGET) $(LOCK_TARGET) $(ATOMIC_TARGET) tests
 
 # Build tests without executing the custom syscall.
-tests: $(TEST_TARGET) $(CORRECTNESS_TARGET) $(INIT_TARGETS) $(FOOTPRINT_TARGETS) $(PLACEMENT_TARGET)
+tests: $(TEST_TARGET) $(CORRECTNESS_TARGET) $(INIT_TARGETS) $(FOOTPRINT_TARGETS) $(PLACEMENT_TARGET) $(TOPOLOGY_TARGET)
 test_pes: $(TEST_TARGET)
 test_correctness: $(CORRECTNESS_TARGET)
 test_replica_init: $(TEST_DIR)/test_replica_init_async
@@ -86,6 +87,11 @@ check-footprint: $(FOOTPRINT_TARGETS)
 
 # Placement uses the same allocation code as the three synchronization modes.
 test_numa_placement: $(PLACEMENT_TARGET)
+
+test_numa_topology: $(TOPOLOGY_TARGET)
+
+check-topology: $(TOPOLOGY_TARGET)
+	./$(TOPOLOGY_TARGET)
 
 # Strict physical validation is opt-in; emulated logical tests are unchanged.
 check-placement: $(PLACEMENT_TARGET)
@@ -148,6 +154,10 @@ $(TEST_DIR)/test_slab_footprint_lock: $(TEST_DIR)/test_slab_footprint.o numa_api
 $(PLACEMENT_TARGET): $(TEST_DIR)/test_numa_placement.o numa_api_async.o neural_network.o wrappers.o
 	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
 
+# Fault injection is linked ONLY into the topology test.
+$(TOPOLOGY_TARGET): $(TEST_DIR)/test_numa_topology.o numa_api_async.o neural_network.o wrappers.o
+	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS) -Wl,--wrap=mbind -Wl,--wrap=numa_max_node -Wl,--wrap=numa_num_configured_nodes
+
 # --- COMPILATION RULES ---
 
 neural_network.o: neural_network.c neural_network.h activation.h read_data.h
@@ -200,7 +210,7 @@ modules-unload:
 
 # Clean userspace without touching the kernel module build trees.
 clean-tests:
-	rm -f $(TEST_TARGET) $(CORRECTNESS_TARGET) $(INIT_TARGETS) $(FOOTPRINT_TARGETS) $(PLACEMENT_TARGET) $(TEST_DIR)/*.o
+	rm -f $(TEST_TARGET) $(CORRECTNESS_TARGET) $(INIT_TARGETS) $(FOOTPRINT_TARGETS) $(PLACEMENT_TARGET) $(TOPOLOGY_TARGET) $(TEST_DIR)/*.o
 
 clean-userspace: clean-tests
 	rm -f $(STD_TARGET) $(ASYNC_TARGET) $(LOCK_TARGET) $(ATOMIC_TARGET) *.o
@@ -211,4 +221,4 @@ clean: clean-userspace
 	-@if [ -d $(USCTM_DIR) ]; then cd $(USCTM_DIR) && $(MAKE) clean; fi
 	-@if [ -d $(PES_DIR) ]; then cd $(PES_DIR) && $(MAKE) clean; fi
 
-.PHONY: all std async lock atomic all-apps tests test_pes test_correctness test_replica_init check-init test_slab_footprint check-footprint test_numa_placement check-placement modules-load modules-unload clean clean-tests clean-userspace
+.PHONY: all std async lock atomic all-apps tests test_pes test_correctness test_replica_init check-init test_slab_footprint check-footprint test_numa_placement check-placement test_numa_topology check-topology modules-load modules-unload clean clean-tests clean-userspace

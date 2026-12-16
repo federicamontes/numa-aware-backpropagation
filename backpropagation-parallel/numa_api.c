@@ -313,11 +313,17 @@ static void slab_advance(char **curr, char *base, size_t capacity, size_t bytes)
 // detect_numa_topology
 // Dynamically discovers the hardware NUMA topology from the Linux kernel.
 // ============================================================================
+static void placement_problem(int node, const char *reason);
+
 void detect_numa_topology(void) {
     // Only auto-detect if not already explicitly set (e.g., by test_pes emulation)
     if (num_numa_nodes <= 1) {
         if (numa_available() >= 0) {
             int detected = numa_num_configured_nodes();
+            /* Current architecture supports a dense physical node-ID space.
+             * Do not silently interpret a sparse topology as a dense one. */
+            if (detected <= 0 || numa_max_node() != detected - 1)
+                placement_problem(-1, "unsupported topology: expected consecutive node IDs starting at 0");
             if (detected > 1) {
                 num_numa_nodes = detected;
             } else {
@@ -338,8 +344,12 @@ static int strict_numa_placement(void) {
 
 static void placement_problem(int node, const char *reason) {
     int strict = strict_numa_placement();
-    fprintf(stderr, "[NUMA-PLACEMENT] %s node %d: %s\n",
-            strict ? "ERROR" : "WARNING (unverified)", node, reason);
+    if (node >= 0)
+        fprintf(stderr, "[NUMA-PLACEMENT] %s node %d: %s\n",
+                strict ? "ERROR" : "WARNING (unverified)", node, reason);
+    else
+        fprintf(stderr, "[NUMA-PLACEMENT] %s: %s\n",
+                strict ? "ERROR" : "WARNING (unverified)", reason);
     if (strict) exit(EXIT_FAILURE);
 }
 
@@ -980,59 +990,113 @@ double* new_model_train(struct NeuralNet* nn, double** X_train, double** y_train
     return metrics;
 }
 
+/* Read the inherited affinity, including taskset and cpuset restrictions.
+ * Grow the mask if the kernel's CPU ID space exceeds the initial size. */
+static cpu_set_t *read_worker_affinity(int *capacity, size_t *bytes) {
+    for (int n = 128; ; ) {
+        cpu_set_t *mask = CPU_ALLOC(n);
+        if (!mask) return NULL;
+        size_t len = CPU_ALLOC_SIZE(n);
+        CPU_ZERO_S(len, mask);
+        if (sched_getaffinity(0, len, mask) == 0) {
+            *capacity = n;
+            *bytes = len;
+            return mask;
+        }
+        int err = errno;
+        CPU_FREE(mask);
+        if (err != EINVAL || n > INT_MAX / 2) {
+            errno = err;
+            return NULL;
+        }
+        n *= 2;
+    }
+}
+
+static void affinity_warning(int rank, int node, const char *reason) {
+    fprintf(stderr, "[NUMA-AFFINITY] WARNING worker %d target node %d: %s\n",
+            rank, node, reason);
+}
+
 void pin_process_to_node(int rank, int target_node) {
-    int max_node = numa_max_node();
-    if (max_node < 0 || target_node > max_node) {
-        int num_cpus = sysconf(_SC_NPROCESSORS_ONLN);
-        if (num_cpus > 0) {
-            cpu_set_t cpuset;
-            CPU_ZERO(&cpuset);
-            CPU_SET(rank % num_cpus, &cpuset);
-            sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
-        }
+    if (rank < 0 || target_node < 0 || num_numa_nodes <= 0) {
+        affinity_warning(rank, target_node, "invalid worker assignment; affinity unchanged");
+        return;
+    }
+    int capacity;
+    size_t bytes;
+    cpu_set_t *allowed = read_worker_affinity(&capacity, &bytes);
+    if (!allowed) {
+        affinity_warning(rank, target_node, "cannot read inherited affinity; affinity unchanged");
         return;
     }
 
-    cpu_set_t cpuset;
-    CPU_ZERO(&cpuset);
-
-    struct bitmask *cpus_in_node = numa_allocate_cpumask();
-    if (numa_node_to_cpus(target_node, cpus_in_node) != 0) {
-        numa_free_cpumask(cpus_in_node);
-        return;
-    }
-
-    int num_cpus = numa_num_possible_cpus();
-    int core_in_node_count = 0;
-    for (int i = 0; i < num_cpus; i++) {
-        if (numa_bitmask_isbitset(cpus_in_node, i)) core_in_node_count++;
-    }
-
-    if (core_in_node_count == 0) {
-        numa_free_cpumask(cpus_in_node);
-        return;
-    }
-
-    int configured_nodes = numa_num_configured_nodes();
-    if (configured_nodes < 1) configured_nodes = 1;
-    int target_core = (rank / configured_nodes) % core_in_node_count;
-    int current_match = 0, core_found = -1;
-
-    for (int i = 0; i < num_cpus; i++) {
-        if (numa_bitmask_isbitset(cpus_in_node, i)) {
-            if (current_match == target_core) {
-                core_found = i;
-                break;
-            }
-            current_match++;
+    struct bitmask *node_cpus = NULL;
+    if (numa_available() >= 0 && target_node <= numa_max_node()) {
+        node_cpus = numa_allocate_cpumask();
+        if (node_cpus && numa_node_to_cpus(target_node, node_cpus) != 0) {
+            numa_bitmask_free(node_cpus);
+            node_cpus = NULL;
         }
     }
-
-    if (core_found != -1) {
-        CPU_SET(core_found, &cpuset);
-        sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
+    int local_count = 0;
+    if (node_cpus) {
+        for (int cpu = 0; cpu < capacity; ++cpu)
+            if (CPU_ISSET_S(cpu, bytes, allowed) &&
+                (unsigned long)cpu < node_cpus->size &&
+                numa_bitmask_isbitset(node_cpus, (unsigned int)cpu))
+                ++local_count;
     }
-    numa_free_cpumask(cpus_in_node);
+    int count = local_count ? local_count : CPU_COUNT_S(bytes, allowed);
+    if (!local_count)
+        affinity_warning(rank, target_node, "no eligible local CPU; using inherited CPUs (locality unverified)");
+    if (count <= 0) {
+        affinity_warning(rank, target_node, "empty inherited affinity; affinity unchanged");
+        goto done;
+    }
+
+    /* rank % num_numa_nodes selects the logical replica in both trainers.
+     * The quotient is its per-replica worker index. */
+    int slot = (local_count ? rank / num_numa_nodes : rank) % count;
+    int selected = -1;
+    for (int cpu = 0; cpu < capacity; ++cpu) {
+        if (!CPU_ISSET_S(cpu, bytes, allowed)) continue;
+        if (local_count && ((unsigned long)cpu >= node_cpus->size ||
+            !numa_bitmask_isbitset(node_cpus, (unsigned int)cpu))) continue;
+        if (slot-- == 0) { selected = cpu; break; }
+    }
+    if (selected < 0) {
+        affinity_warning(rank, target_node, "CPU selection failed; affinity unchanged");
+        goto done;
+    }
+    cpu_set_t *chosen = CPU_ALLOC(capacity);
+    if (!chosen) {
+        affinity_warning(rank, target_node, "cannot allocate CPU mask; affinity unchanged");
+        goto done;
+    }
+    CPU_ZERO_S(bytes, chosen);
+    CPU_SET_S(selected, bytes, chosen);
+    if (sched_setaffinity(0, bytes, chosen) < 0) {
+        char reason[256];
+        snprintf(reason, sizeof(reason), "sched_setaffinity failed: %s", strerror(errno));
+        affinity_warning(rank, target_node, reason);
+    } else {
+        CPU_ZERO_S(bytes, chosen);
+        if (sched_getaffinity(0, bytes, chosen) < 0 ||
+            CPU_COUNT_S(bytes, chosen) != 1 ||
+            !CPU_ISSET_S(selected, bytes, chosen)) {
+            affinity_warning(rank, target_node, "cannot confirm selected CPU");
+        } else {
+            const char *verbose = getenv("NUMA_AFFINITY_VERBOSE");
+            if (verbose && strcmp(verbose, "1") == 0)
+                fprintf(stderr, "[NUMA-AFFINITY] worker %d target node %d CPU %d (%s)\n",
+                        rank, target_node, selected, local_count ? "local CPU" : "fallback CPU");
+        }
+    }
+    CPU_FREE(chosen);
+done:
+    if (node_cpus) numa_bitmask_free(node_cpus);
+    CPU_FREE(allowed);
 }
 
 
