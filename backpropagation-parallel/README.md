@@ -1,235 +1,199 @@
 # NUMA-Aware Parallel Neural Network Engine in C
 
-In this project, the backpropagation algorithm in feedforward neural networks is implemented using standard C. A data structure to store and manipulate neural network weights is created. Algorithms are designed to perform forward propagation, back propagation, and update weights using Stochastic Gradient Descent (SGD) and Adam optimizers with mini-batching. The user can specify the number of hidden layers, number of neurons in each hidden layer, the loss function, the optimizer, and the activation function to be used. For demonstration, a neural network model is trained and tested on the MNIST dataset for handwritten digit recognition.
+This research prototype implements feedforward neural network training using C, with SGD and Adam optimizers, mini-batching in the parallel engine and MNIST digit classification as the application. The current `main.c` selects the architecture `[784, 64, 32, 10]`; changing the architecture requires editing that configuration and rebuilding. The sequential implementation is retained as a reference.
 
-**Novel Contribution:** This repository introduces a high-performance **NUMA-aware parallelization engine**. Using a custom Linux Kernel Module (LKM), it performs zero-copy $O(1)$ Page Middle Directory (PMD) switching at 2 MiB PMD-aligned boundaries. This keeps working buffers process-private while allowing shared model parameters to be synchronized across multiple NUMA sockets. The parallelization is achieved transparently via GCC linker wrapping (`-Wl,--wrap`), requiring **zero modifications** to the standard serial machine learning logic.
+The NUMA-aware engine uses shared model replicas and a custom Linux kernel module (PES) to switch PMD entries in a worker's address space. A worker can use the same canonical pointer values to address its selected replica. The PMD exchange itself does not copy the model; the complete activation also touches the corresponding pages and performs TLB invalidation. GCC linker wrapping (`-Wl,--wrap`) redirects selected neural network functions while retaining the existing public API.
 
-Original sequential code adapted from: [https://github.com/sm823zw/Neural-Network-Backprop-using-C/tree/allocation_nn](https://github.com/sm823zw/Neural-Network-Backprop-using-C/tree/allocation_nn)
+Original sequential code adapted from [Neural-Network-Backprop-using-C](https://github.com/sm823zw/Neural-Network-Backprop-using-C).
 
-## Prerequisites
+## 1. Source organization
 
-To build and run this project, you need a Linux environment with the following:
+```text
+backpropagation-parallel/
+├── main.c
+├── neural_network.c
+├── neural_network.h
+├── activation.h
+├── read_data.h
+├── numa_api.c
+├── wrappers.c
+├── numa_utilities/
+│   ├── numa_memory.c
+│   ├── numa_memory.h
+│   ├── numa_topology.c
+│   ├── numa_topology.h
+│   ├── numa_view.c
+│   ├── numa_view.h
+│   ├── ipc_lock.c
+│   └── ipc_lock.h
+├── tests/
+│   ├── README.md
+│   ├── test_replica_init.c
+│   ├── test_slab_footprint.c
+│   ├── test_numa_placement.c
+│   ├── test_numa_topology.c
+│   ├── test_memory_lifecycle.c
+│   ├── test_numa_nn.c
+│   └── test_correctness.c
+├── results_baseline_training/
+├── Makefile
+└── README.md
+```
 
-*   **Compiler:** `gcc` (GNU Compiler Collection)
+| Module | Responsibility |
+|---|---|
+| `main.c` | Dataset loading, CLI configuration, epoch loop and metrics |
+| `neural_network.c/.h` | Sequential neural network routines, public API and `NeuralNet` structure |
+| `numa_api.c` | Gradient accumulation, SGD/Adam updates, replica reconciliation, atomic operations, worker creation and training orchestration in all three modes |
+| `wrappers.c` | Linker interception: allocation, initialization, training, evaluation and deallocation |
+| `numa_utilities/numa_memory.c/.h` | Checked slab footprint, canonical mapping, replica initialization, private workspace allocation, master evaluation view and teardown |
+| `numa_utilities/numa_topology.c/.h` | Node discovery, `mbind()`, `move_pages()` residency queries, CPU affinity and diagnostics |
+| `numa_utilities/numa_view.c/.h` | Validation and activation of canonical views, PES syscall interface |
+| `numa_utilities/ipc_lock.c/.h` | LOCK-mode auxiliary mapping, gradient reduction storage, mutexes and barriers (not the training reduction algorithm) |
 
-*   **Math Library:** Standard C math library (`-lm` flag)
+The utility objects are mode-independent and linked into ASYNC, ATOMIC and LOCK binaries. `numa_api.c` is compiled separately for each mode; `wrappers.c` retains its existing LOCK-specific build. `neural_network.h`, function signatures, shared layout and global names are unchanged. The former top-level `ipc_lock.h` is now in `numa_utilities/`.
 
-*   **NUMA Library:** `libnuma` for memory policies and hardware discovery (`-lnuma` flag)
-    *   Install on Ubuntu/Debian: `sudo apt update && sudo apt install build-essential linux-headers-$(uname -r) libnuma-dev`
+### Shared and private memory
 
----
+The allocator reserves a canonical range beginning at `0x1000000000` with one 2 MiB stride per replica. Each slab stores dimensions, pointer tables, weights, biases and both Adam moments for weights and biases. For the MNIST shape, the exact aligned payload is 1,456,256 bytes per replica; the complete reservation is 2,097,152 bytes. Oversized models and ranges crossing the supported PES page-directory boundary are rejected.
 
-## Building the Project
+All stored shared pointers are canonical. Before any switch, the parent sees replica 0 through those pointers; the allocator initializes that replica once and copies the payload into other slabs. Workers are assigned a replica by `rank % num_numa_nodes`, pinned and then activate its view. Each worker uses a private `NeuralNet` descriptor with shared parameter pointers and private heap allocations (`in`, `out`, `targets`, `delta`, `dw`, `db`). Evaluation similarly uses a master-private descriptor without modifying the shared descriptor. The master evaluates replica 0 after workers terminate. The correctness of global model reconciliation is a separate training investigation.
 
-### 1. Dataset Preparation
-Ensure the MNIST datasets are present and uncompressed in the `backpropagation-parallel` directory:
+## 2. Prerequisites
+
+Linux x86-64 with 4 KiB base pages, GCC, GNU Make, libm, pthreads and libnuma. On Ubuntu/Debian:
+
+```bash
+sudo apt update
+sudo apt install build-essential libnuma-dev numactl
+# Only needed to compile the kernel modules:
+sudo apt install linux-headers-$(uname -r)
+```
+
+Run all subsequent commands from `backpropagation-parallel/`.
+
+### Dataset
+
+For actual training, provide the full MNIST CSV files with header rows in this directory (60,000 training and 10,000 test rows). The loader reads both full datasets, even if a smaller training subset is requested. The tests use synthetic inputs or network dimensions only and do not need the CSV files.
 
 ```bash
 ls -lh mnist_train.csv mnist_test.csv
-# If zipped: unzip mnist_t.zip
+# If using the repository's dataset archive, extract it first.
 ```
 
-### 2. Kernel Module Management (LKM)
-**Compile and load the LKM into the kernel (prompts for sudo)**
+### Kernel module (PES)
+
+Required when activating nonzero replica views, not for the ordinary single-replica UMA path or the userspace-only tests. Use an isolated experimental machine/VM and the kernel version supported by the module. Verify the installed syscall number matches `PES` in `numa_utilities/numa_view.c` (currently 156).
 
 ```bash
 make modules-load
-```
-
-**Verify the modules have been loaded successfully:**
-
-```bash
-lsmod | grep -E "the_pte_entry_switcher|the_usctm"
-```
-
-**Unload the LKM when finished:**
-
-```bash
+lsmod | grep -E 'the_pte_entry_switcher|the_usctm'
+# When finished, with no active workers:
 make modules-unload
 ```
 
-### 3. Compiling the Application Binaries
+## 3. Build targets
 
-Run the following commands from `backpropagation-parallel/`. The build system supports compiling the standard sequential baseline alongside three distinct parallel synchronization modes. Test sources, object files and executables are located in `tests/`.
+| Command | Output / purpose |
+|---|---|
+| `make` or `make std` | `nn_app_std` — sequential heap baseline, no wrapping or NUMA utilities |
+| `make async` | `nn_app_numa_async` — asynchronous direct parameter updates (Hogwild-like) |
+| `make atomic` | `nn_app_numa_atomic` — CAS-based atomic subtraction of parameter deltas |
+| `make lock` | `nn_app_numa_lock` — synchronous mini-batch reduction with mutex and two barriers |
+| `make tests` | Build all 13 test binaries; no execution |
+| `make all-apps` | Build all four applications and all test binaries |
+| `make clean-tests` | Remove test executables and test object files |
+| `make clean-userspace` | Remove application, utility and test objects/executables; preserve metrics and kernel build trees |
+| `make clean` | Clean userspace and kernel builds and remove `metrics_training.txt` |
 
-| Make Command      | Generated Binary      | Description |
-|---                |---                    |          ---|
-| `make std`        | `nn_app_std`          | Standard CPU baseline (heap malloc, sequential, no wrappers). |
-| `make async`      | `nn_app_numa_async`   | NUMA engine: asynchronous (Hogwild!-like) lock-free updates. |
-| `make atomic`     | `nn_app_numa_atomic`  | NUMA engine: atomic FAD (Fetch-And-Add) CAS loop updates. |
-| `make lock`       | `nn_app_numa_lock`    | NUMA engine: synchronous lock-based reduction (2-phase barriers). |
-| `make tests` | All five test executables in `tests/` | Compiles the validation suite without executing it. |
-| `make test_replica_init` | `tests/test_replica_init_async` | Compiles the replica initialization regression test (ASYNC). |
-| `make test_pes` | `tests/test_pes` | Compiles the PMD switching and workspace isolation test. |
-| `make test_correctness` | `tests/test_correctness` | Compiles the controlled numerical parity test. |
-| `make check-init` | `tests/test_replica_init_{async,atomic,lock}` | Builds and runs the replica initialization checks in all three modes. |
-| `make all-apps` | All application and test binaries | Compiles all binaries without running the tests. |
-| `make clean-tests` | — | Removes test executables and test object files. |
-| `make clean-userspace` | — | Removes userspace build artifacts; preserves kernel module build trees and `metrics_training.txt`. |
-| `make clean` | — | Cleans userspace and kernel module build artifacts and removes `metrics_training.txt`. |
-
-**Example build:**
+The legacy selectors `make NUMA=1 MODE=ASYNC`, `MODE=ATOMIC` and `MODE=LOCK` remain available. The mode-specific training objects are `numa_api_async.o`, `numa_api_atomic.o`, `numa_api_lock.o`; all link the four common utility objects. Fault-injection flags remain restricted to their respective test targets.
 
 ```bash
 make clean-userspace
-make all-apps
+make -j all-apps
 ```
 
-## Running
-All application binaries (`nn_app_std`, `nn_app_numa_async`, `nn_app_numa_atomic`, `nn_app_numa_lock`) share the exact same CLI positional arguments. 
+## 4. Training
 
-**Format:**
+All four applications accept the same optional positional arguments:
 
-```bash
-./<binary> [lr] [init_lr] [act] [loss] [opt] [samples] [batch_size] [epochs] [workers]
+```text
+./<binary> [lr] [init_lr] [act] [loss] [opt] [samples] [batch_size] [epochs] [workers] [wct]
 ```
 
-**Positional Arguments:**
-
-| Index | Parameter | Example Value | Description |
+| Position | Argument | Default | Description |
 |---|---|---|---|
-| `argv[1]` | Learning Rate (`lr`) | `0.0001` | Initial step size for gradient updates. |
-| `argv[2]` | Decay Base LR (`init_lr`) | `0.0001` | Base learning rate for exponential decay. |
-| `argv[3]` | Activation Function (`act`) | `relu` | Hidden layer activation function (`relu`, `tanh`, or `sigmoid`). |
-| `argv[4]` | Loss Function (`loss`) | `ce` | Loss criterion (`ce` for Cross-Entropy, `mse` for Mean Squared Error). |
-| `argv[5]` | Optimizer (`opt`) | `adam` | Optimization algorithm (`adam` or `sgd`). |
-| `argv[6]` | Training Samples | `10000` | Number of training samples per epoch (up to 60,000). |
-| `argv[7]` | Mini-Batch Size | `16` | Gradient accumulation window (*ignored by `nn_app_std`*). |
-| `argv[8]` | Epochs | `5` | Max epochs to run (0 to rely purely on WCT time limit).. |
-| `argv[9]` | Workers | `2` or `4` | Number of parallel worker processes (*ignored by `nn_app_std`*). |
-| `argv[10]`| WCT | 20 | Wall-clock time limit in seconds (0.0 for no time limit).|
+| 1 | `lr` | `0.0001` | Learning rate for the first epoch |
+| 2 | `init_lr` | `0.0001` | Base for subsequent exponential LR decay |
+| 3 | `act` | `relu` | Hidden activation: `relu`, `tanh`, `sigmoid` |
+| 4 | `loss` | `ce` | Cross entropy (`ce`) or mean squared error (`mse`) |
+| 5 | `opt` | `adam` | `adam` or `sgd` |
+| 6 | `samples` | `10000` | Training samples per epoch, at most 60,000 |
+| 7 | `batch_size` | `1` | Parallel gradient accumulation window; unused by STD |
+| 8 | `epochs` | `5` | Epoch limit; zero selects the effective `INT_MAX` limit |
+| 9 | `workers` | `1` | Worker processes; unused by STD |
+| 10 | `wct` | `0` | Wall-clock limit in seconds; zero disables it |
 
-
-**Stopping Criterion Logic ("Whichever Comes First")**:
-
-    If epochs > 0 and wct = 0, training stops after N epochs.
-
-    If epochs = 0 and wct > 0, training runs continuously until the time limit elapses.
-
-    If epochs > 0 and wct > 0, training stops when either the epoch limit OR the time limit is hit first.
-
-**Example runs:**
-
-**Sequential Baseline (5 epochs)**
-`./nn_app_std 0.0001 0.0001 relu ce adam 10000 16 5 1`
-
-**Parallel Version (Atomic, 4 Workers, Batch 32, 20s WCT)**
-`./nn_app_numa_atomic 0.002 0.002 relu ce adam 10000 32 0 4 20`
-
-**Parallel Version (Atomic, 4 Workers, Batch 32, 5 epochs OR 20s WCT)**
-`./nn_app_numa_atomic 0.002 0.002 relu ce adam 10000 32 5 4 20`
-
-
-## Output:
-The program will print epoch-by-epoch metrics to the console and generate an output file named metrics_training.txt with the following CSV format:
-
-*epoch,train_loss,train_acc,test_loss,test_acc*
-
-## Testing & Validation Suite
-
-The project includes three validation tests in `backpropagation-parallel/tests/`: replica initialization, controlled numerical parity, and PMD switching with process-private workspace isolation. All commands below are run from `backpropagation-parallel/`.
+The time limit is checked before starting each epoch, so a running epoch is not interrupted and may finish after the requested time. Use positive sample and batch sizes and a positive worker count. Avoid oversubscription. The current driver sets `NUMA_BATCH_SIZE` and `NUMA_WORKERS` from the positional arguments.
 
 ```bash
-make tests
+# Sequential and single-worker regression reference runs (same CLI settings).
+./nn_app_std         0.0001 0.0001 relu ce adam 10000 1 5 1 0
+./nn_app_numa_async  0.0001 0.0001 relu ce adam 10000 1 5 1 0
+./nn_app_numa_atomic 0.0001 0.0001 relu ce adam 10000 1 5 1 0
+./nn_app_numa_lock   0.0001 0.0001 relu ce adam 10000 1 5 1 0
+
+# Example UMA run: four eligible CPUs, no physical NUMA speedup claim.
+NUMA_AFFINITY_VERBOSE=1 ./nn_app_numa_atomic 0.002 0.002 relu ce adam 10000 32 5 4 0
+# Example: time-limited run, checking the limit between epochs.
+./nn_app_numa_atomic 0.002 0.002 relu ce adam 10000 32 0 4 20
 ```
 
-This builds all test executables without executing them. The initialization and numerical parity tests require neither the custom kernel module nor the MNIST dataset. The PMD switching test requires the PES kernel module to be loaded when testing noncanonical views.
+Each application writes `metrics_training.txt`, replacing the previous file. Archive it after every run. The CSV schema is:
 
-### 1. Replica Initialization Regression Test (`test_replica_init.c`)
-
-Before PMD switching, all shared internal pointers resolve to the canonical slab in the parent's address space. Calling `init_nn_shared()` on each replica descriptor would therefore repeatedly initialize slab 0. The corrected `setup_numa_model()` initializes slab 0 once and copies its payload into the remaining slabs, excluding the `NeuralNet` descriptor to preserve replica-specific canaries and metadata.
-
-The regression test inspects each logical replica through the parent's unswitched mapping using slab-local offsets. It checks:
-
-- Fixed canonical address, slab stride, mapping size and replica-specific canaries.
-- Layer dimensions, canonical pointer values at every pointer-table level and memory span bounds.
-- Finite and identical initialized weights, zero-initialized biases and Adam state, and zero reserved weight indices.
-
-**Run the complete initialization suite:**
-
-```bash
-make check-init
+```csv
+epoch,time_sec,train_loss,train_acc,test_loss,test_acc
 ```
 
-This builds `tests/test_replica_init_async`, `tests/test_replica_init_atomic` and `tests/test_replica_init_lock`, then runs five checks for each executable (15 checks in total). The tests use two logical replicas and the small `[3, 5, 2]` and MNIST `[784, 64, 32, 10]` network architectures.
+`time_sec` is cumulative elapsed time measured from the start of training; accuracy is reported as a fraction. `results_baseline_training/` contains reference runs of the sequential and single-worker parallel configurations. Some historical CSVs have duplicate header rows; filter these when parsing. Use identical input data, CLI options and build settings for before/after regressions, and compare the numerical columns separately from timing. Existing baselines are similar but not identical across training strategies; this is not a claim of exact sequential equivalence.
 
-**Run individual checks (ASYNC example):**
+## 5. Experimental topology assumptions
+
+The current target is static Linux NUMA topology with dense node IDs starting at zero, memory-bearing nodes, full access to the selected worker CPUs and no oversubscription. The allocator binds before first-touch. In strict mode (`NUMA_STRICT_PLACEMENT=1`) memory policy/residency failures are fatal; default mode retains explicit warnings and logical emulation for UMA tests. `NUMA_AFFINITY_VERBOSE=1` prints selected worker CPUs. Affinity fallback is retained for emulation; strict memory mode does not enforce unique or local CPU assignments by itself. Reject fallback and repeated CPU assignments in real experiments. Control SMT if one worker per physical core is required.
 
 ```bash
-make test_replica_init
-./tests/test_replica_init_async --layout-only
-./tests/test_replica_init_async --layout-only --mnist
-./tests/test_replica_init_async --probe
-./tests/test_replica_init_async
-./tests/test_replica_init_async --mnist
+numactl --hardware
+lscpu -e=CPU,CORE,SOCKET,NODE,ONLINE
+grep -E 'Cpus_allowed_list|Mems_allowed_list' /proc/self/status
+getconf PAGESIZE
 ```
 
-`--layout-only` checks allocation before numerical initialization; `--probe` compares one active weight across replicas; the default mode checks all shared numerical arrays. `--mnist` selects the larger architecture without loading the dataset.
+A UMA host normally uses one replica, and no PES switch is needed. Two or three logical replicas on UMA test virtual layout and switching, not physical locality. Real multi-node placement must be verified before and after the intended view switch in a separate hardware validation.
 
-**Expected result:** All checks report `PASS` and exit with status 0. Before the initialization fix, the layout checks are expected to pass but the initialized weight comparisons fail. These tests validate logical replica contents for the tested architectures, not physical NUMA residency, arbitrary model sizes, PMD switching or concurrent update correctness.
+## 6. Regression suite
 
-### 2. Controlled Numerical Parity Test (`test_correctness.c`)
-
-Compares a heap-allocated model and a NUMA-mapped model using identical manually initialized parameters and inputs. Both models use the same gradient accumulation and parameter update routines. The test checks shared/private memory separation, forward propagation, backpropagation deltas, accumulated gradients, one SGD update and 100 Adam updates.
+See [tests/README.md](tests/README.md) for all test targets, options, expected results and coverage limits. The following is the routine userspace regression gate:
 
 ```bash
-make test_correctness
+unset NUMA_STRICT_PLACEMENT
+make clean-userspace
+make all-apps
+make check-init check-footprint check-topology check-lifecycle
+make check-placement
 ./tests/test_correctness
 ```
 
-**Expected result:** All checks pass within an absolute tolerance of `1e-12`, with finite numerical values and exit status 0. The revised test reports `>>> FINAL RESULT: CONTROLLED NUMERICAL PARITY WITHIN TOLERANCE <<<` on success. This is a controlled numerical comparison, not a proof of bit-for-bit parity with the complete sequential training algorithm.
-
-### 3. PMD Switching & Memory Isolation Test (`test_numa_nn.c` / `test_pes`)
-
-Checks the custom `pes` syscall's view selection through replica-specific canaries and tests process-private activation isolation across workers.
-
-**Usage:** `./tests/test_pes [num_numa_nodes] [num_workers]`
+With the intended PES kernel module loaded, in the experimental VM:
 
 ```bash
-make test_pes
-# With the intended PES kernel module loaded:
-./tests/test_pes 2 4
+NUMA_AFFINITY_VERBOSE=1 ./tests/test_pes 1 4
+NUMA_AFFINITY_VERBOSE=1 ./tests/test_pes 2 4
+make check-pointers
+sudo dmesg | tail -100
 ```
 
-The example launches four workers over two logical replicas. The revised test checks child termination status in addition to the canary, layer dimension and private activation checks.
+The two-replica run is logical emulation on UMA and may reuse a CPU. `check-pointers` checks the complete canonical pointer graph and reads/writes all six numerical arrays after switching. These are isolated memory tests, not concurrent optimizer tests.
 
-**Expected result:** Each worker observes its expected canary and retains its own activation value. The suite reports `>>> SUITE RESULT: SUCCESS ... <<<` and exits with status 0. This test does not establish physical NUMA page residency.
+## 7. Current validation boundaries
 
-The numerical parity and PMD switching executables are linked against the ASYNC implementation; only the replica initialization regression test is built and executed in all three synchronization configurations by `make check-init`.
-
-## 📁 Directory Structure
-
-```text
-.
-├── backpropagation-original/        # BASELINE: Standard sequential implementation (reference)
-│   ├── neural_network.c             # Original ML logic 
-│   ├── activation.h                 # Standard activation functions
-│   ├── read_data.h                  # MNIST CSV loader
-│   └── Makefile                     # Build script for baseline execution
-│
-├── backpropagation-parallel/        # NUMA-AWARE PARALLEL FRAMEWORK
-│   ├── main.c                       # Application entry point (pure C, should be transparent)
-│   ├── neural_network.c             # Standard ML logic (pure C, sequential baseline)
-│   ├── numa_api.c                   # Memory allocation, NUMA-aware API, and synchronization logic
-│   ├── wrappers.c                   # GCC linker-level wrappers for execution transparency
-│   ├── ipc_lock.h                   # 128-byte padded shared memory structures (Barriers/Mutexes)
-│   ├── activation.h                 # Shared math headers
-│   ├── read_data.h                  # Shared data loading logic
-│   ├── tests/                       # Validation sources and generated test artifacts
-│   │   ├── test_replica_init.c       # Replica layout and initialization regression test
-│   │   ├── test_numa_nn.c            # PMD switching and private workspace isolation
-│   │   └── test_correctness.c        # Controlled numerical parity test
-│   └── Makefile                     # Advanced build script for std/async/atomic/lock targets
-│
-├── pte-entry-switcher/              # KERNEL: LKM support infrastructure
-│   ├── PTE-entry-switcher/          # Core module for dynamic Page Table manipulation
-│   │   └── pte-entry-switcher.c     # Implementation of the custom PTE-switch syscall (156)
-│   └── Linux-sys_call_table.../     # Kernel utility to locate the sys_call_table
-│       ├── lib/                     # Support libraries for table discovery
-│       └── usctm.c                  # System Call Table Modifier implementation
-│
-├── Project Report.pdf               # Comprehensive technical documentation
-├── README.md                        # Project overview and architecture (This file)
-└── TODO.txt                         # Development roadmap and pending tasks
-
-```
+The allocation investigations passed on a single-node VM, including the logical-replica PES access test. Numerical parity is controlled, not a proof of equivalence to the complete sequential trainer. Still outstanding: actual multi-node physical residency (including after PES), kernel TLB invalidation warning and page-table teardown correctness, strict dedicated-core enforcement, private allocation-failure handling, LOCK IPC sizing and failure handling, concurrent replica updates and Adam states, and full training convergence/accuracy. This structural split intentionally retains the current algorithms and these known limitations.

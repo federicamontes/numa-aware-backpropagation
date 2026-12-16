@@ -31,6 +31,11 @@ WRAP_FLAGS = -Wl,--wrap=newNet \
 
 NUMA_LDFLAGS = $(LDFLAGS) -lnuma $(WRAP_FLAGS) -pthread
 
+# Mode-independent NUMA support (compiled once for all NUMA binaries).
+NUMA_UTIL_DIR = numa_utilities
+NUMA_COMMON_OBJS = $(addprefix $(NUMA_UTIL_DIR)/,numa_memory.o numa_topology.o numa_view.o ipc_lock.o)
+NUMA_UTIL_HEADERS = $(addprefix $(NUMA_UTIL_DIR)/,numa_memory.h numa_topology.h numa_view.h ipc_lock.h)
+
 # Build configuration flags
 NUMA ?= 0
 # Synchronization modes: ASYNC (default), ATOMIC, or LOCK
@@ -127,56 +132,56 @@ $(STD_TARGET): main_std.o neural_network.o
 	$(CC) $(CFLAGS) main_std.o neural_network.o -o $(STD_TARGET) $(LDFLAGS)
 
 # 2. NUMA Asynchronous (Hogwild!)
-$(ASYNC_TARGET): main_numa.o neural_network.o numa_api_async.o wrappers.o
-	$(CC) $(CFLAGS) main_numa.o neural_network.o numa_api_async.o wrappers.o -o $(ASYNC_TARGET) $(NUMA_LDFLAGS)
+$(ASYNC_TARGET): main_numa.o neural_network.o numa_api_async.o wrappers.o $(NUMA_COMMON_OBJS)
+	$(CC) $(CFLAGS) $^ -o $(ASYNC_TARGET) $(NUMA_LDFLAGS)
 
 # 3. NUMA Synchronous (Lock-Based Reduction)
-$(LOCK_TARGET): main_numa.o neural_network.o numa_api_lock.o wrappers_lock.o
-	$(CC) $(CFLAGS) main_numa.o neural_network.o numa_api_lock.o wrappers_lock.o -o $(LOCK_TARGET) $(NUMA_LDFLAGS)
+$(LOCK_TARGET): main_numa.o neural_network.o numa_api_lock.o wrappers_lock.o $(NUMA_COMMON_OBJS)
+	$(CC) $(CFLAGS) $^ -o $(LOCK_TARGET) $(NUMA_LDFLAGS)
 
 # 4. NUMA Atomic (Fetch-And-Add / FAD)
-$(ATOMIC_TARGET): main_numa.o neural_network.o numa_api_atomic.o wrappers.o
-	$(CC) $(CFLAGS) main_numa.o neural_network.o numa_api_atomic.o wrappers.o -o $(ATOMIC_TARGET) $(NUMA_LDFLAGS)
+$(ATOMIC_TARGET): main_numa.o neural_network.o numa_api_atomic.o wrappers.o $(NUMA_COMMON_OBJS)
+	$(CC) $(CFLAGS) $^ -o $(ATOMIC_TARGET) $(NUMA_LDFLAGS)
 
 # 5. Test suites: existing integration tests use ASYNC as before.
-$(TEST_TARGET): $(TEST_DIR)/test_numa_nn.o numa_api_async.o neural_network.o wrappers.o
+$(TEST_TARGET): $(TEST_DIR)/test_numa_nn.o numa_api_async.o neural_network.o wrappers.o $(NUMA_COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
 
-$(CORRECTNESS_TARGET): $(TEST_DIR)/test_correctness.o numa_api_async.o neural_network.o wrappers.o
+$(CORRECTNESS_TARGET): $(TEST_DIR)/test_correctness.o numa_api_async.o neural_network.o wrappers.o $(NUMA_COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
 
-$(TEST_DIR)/test_replica_init_async: $(TEST_DIR)/test_replica_init.o numa_api_async.o neural_network.o wrappers.o
+$(TEST_DIR)/test_replica_init_async: $(TEST_DIR)/test_replica_init.o numa_api_async.o neural_network.o wrappers.o $(NUMA_COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
 
-$(TEST_DIR)/test_replica_init_atomic: $(TEST_DIR)/test_replica_init.o numa_api_atomic.o neural_network.o wrappers.o
+$(TEST_DIR)/test_replica_init_atomic: $(TEST_DIR)/test_replica_init.o numa_api_atomic.o neural_network.o wrappers.o $(NUMA_COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
 
-$(TEST_DIR)/test_replica_init_lock: $(TEST_DIR)/test_replica_init.o numa_api_lock.o neural_network.o wrappers_lock.o
+$(TEST_DIR)/test_replica_init_lock: $(TEST_DIR)/test_replica_init.o numa_api_lock.o neural_network.o wrappers_lock.o $(NUMA_COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
 
-$(TEST_DIR)/test_slab_footprint_async: $(TEST_DIR)/test_slab_footprint.o numa_api_async.o neural_network.o wrappers.o
+$(TEST_DIR)/test_slab_footprint_async: $(TEST_DIR)/test_slab_footprint.o numa_api_async.o neural_network.o wrappers.o $(NUMA_COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
 
-$(TEST_DIR)/test_slab_footprint_atomic: $(TEST_DIR)/test_slab_footprint.o numa_api_atomic.o neural_network.o wrappers.o
+$(TEST_DIR)/test_slab_footprint_atomic: $(TEST_DIR)/test_slab_footprint.o numa_api_atomic.o neural_network.o wrappers.o $(NUMA_COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
 
-$(TEST_DIR)/test_slab_footprint_lock: $(TEST_DIR)/test_slab_footprint.o numa_api_lock.o neural_network.o wrappers_lock.o
+$(TEST_DIR)/test_slab_footprint_lock: $(TEST_DIR)/test_slab_footprint.o numa_api_lock.o neural_network.o wrappers_lock.o $(NUMA_COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
 
-$(PLACEMENT_TARGET): $(TEST_DIR)/test_numa_placement.o numa_api_async.o neural_network.o wrappers.o
+$(PLACEMENT_TARGET): $(TEST_DIR)/test_numa_placement.o numa_api_async.o neural_network.o wrappers.o $(NUMA_COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS)
 
 # Fault injection is linked ONLY into the topology test.
-$(TOPOLOGY_TARGET): $(TEST_DIR)/test_numa_topology.o numa_api_async.o neural_network.o wrappers.o
+$(TOPOLOGY_TARGET): $(TEST_DIR)/test_numa_topology.o numa_api_async.o neural_network.o wrappers.o $(NUMA_COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS) -Wl,--wrap=mbind -Wl,--wrap=numa_max_node -Wl,--wrap=numa_num_configured_nodes
 
-$(TEST_DIR)/test_memory_lifecycle_async: $(TEST_DIR)/test_memory_lifecycle.o numa_api_async.o neural_network.o wrappers.o
+$(TEST_DIR)/test_memory_lifecycle_async: $(TEST_DIR)/test_memory_lifecycle.o numa_api_async.o neural_network.o wrappers.o $(NUMA_COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS) -Wl,--wrap=munmap
 
-$(TEST_DIR)/test_memory_lifecycle_atomic: $(TEST_DIR)/test_memory_lifecycle.o numa_api_atomic.o neural_network.o wrappers.o
+$(TEST_DIR)/test_memory_lifecycle_atomic: $(TEST_DIR)/test_memory_lifecycle.o numa_api_atomic.o neural_network.o wrappers.o $(NUMA_COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS) -Wl,--wrap=munmap
 
-$(TEST_DIR)/test_memory_lifecycle_lock: $(TEST_DIR)/test_memory_lifecycle.o numa_api_lock.o neural_network.o wrappers_lock.o
+$(TEST_DIR)/test_memory_lifecycle_lock: $(TEST_DIR)/test_memory_lifecycle.o numa_api_lock.o neural_network.o wrappers_lock.o $(NUMA_COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(NUMA_LDFLAGS) -Wl,--wrap=munmap
 
 # --- COMPILATION RULES ---
@@ -190,20 +195,23 @@ main_std.o: main.c neural_network.h
 main_numa.o: main.c neural_network.h
 	$(CC) $(CFLAGS) -DNUMA_API_ENABLED -c main.c -o main_numa.o
 
-wrappers.o: wrappers.c neural_network.h
+wrappers.o: wrappers.c neural_network.h $(NUMA_UTIL_DIR)/numa_memory.h
 	$(CC) $(CFLAGS) -DNUMA_API_ENABLED -c wrappers.c -o wrappers.o
 
-wrappers_lock.o: wrappers.c neural_network.h
+wrappers_lock.o: wrappers.c neural_network.h $(NUMA_UTIL_DIR)/numa_memory.h
 	$(CC) $(CFLAGS) -DNUMA_API_ENABLED -DSYNC_LOCK -c wrappers.c -o wrappers_lock.o
 
-numa_api_async.o: numa_api.c ipc_lock.h neural_network.h activation.h
+numa_api_async.o: numa_api.c neural_network.h activation.h $(NUMA_UTIL_HEADERS)
 	$(CC) $(CFLAGS) -DNUMA_API_ENABLED -DSYNC_ASYNC -c numa_api.c -o numa_api_async.o
 
-numa_api_lock.o: numa_api.c ipc_lock.h neural_network.h activation.h
+numa_api_lock.o: numa_api.c neural_network.h activation.h $(NUMA_UTIL_HEADERS)
 	$(CC) $(CFLAGS) -DNUMA_API_ENABLED -DSYNC_LOCK -c numa_api.c -o numa_api_lock.o
 
-numa_api_atomic.o: numa_api.c ipc_lock.h neural_network.h activation.h
+numa_api_atomic.o: numa_api.c neural_network.h activation.h $(NUMA_UTIL_HEADERS)
 	$(CC) $(CFLAGS) -DNUMA_API_ENABLED -DATOMIC_UPDATE -c numa_api.c -o numa_api_atomic.o
+
+$(NUMA_UTIL_DIR)/%.o: $(NUMA_UTIL_DIR)/%.c neural_network.h $(NUMA_UTIL_HEADERS)
+	$(CC) $(CFLAGS) -DNUMA_API_ENABLED -c $< -o $@
 
 $(TEST_DIR)/%.o: $(TEST_DIR)/%.c neural_network.h
 	$(CC) $(CFLAGS) -DNUMA_API_ENABLED -c $< -o $@
@@ -234,7 +242,7 @@ clean-tests:
 	rm -f $(TEST_TARGET) $(CORRECTNESS_TARGET) $(INIT_TARGETS) $(FOOTPRINT_TARGETS) $(PLACEMENT_TARGET) $(TOPOLOGY_TARGET) $(LIFECYCLE_TARGETS) $(TEST_DIR)/*.o
 
 clean-userspace: clean-tests
-	rm -f $(STD_TARGET) $(ASYNC_TARGET) $(LOCK_TARGET) $(ATOMIC_TARGET) *.o
+	rm -f $(STD_TARGET) $(ASYNC_TARGET) $(LOCK_TARGET) $(ATOMIC_TARGET) *.o $(NUMA_COMMON_OBJS)
 	rm -f test_pes test_correctness test_replica_init test_replica_init_async test_replica_init_atomic test_replica_init_lock
 
 clean: clean-userspace

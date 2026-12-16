@@ -45,4 +45,8 @@ typedef struct {
     size_t total_mmap_bytes;
 } NodeIPCContext;
 
+NodeIPCContext* init_node_ipc_context(int n_workers, int n_layers,
+                                     const int n_neurons_per_layer[], int total_samples);
+void destroy_node_ipc_context(NodeIPCContext* ipc);
+
 #endif // ipc_lock_H

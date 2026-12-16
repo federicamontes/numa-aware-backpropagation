@@ -4,6 +4,7 @@
 #include <numa.h>
 #include <unistd.h>
 #include "neural_network.h"
+#include "numa_utilities/numa_memory.h"
 
 extern struct NeuralNet* __real_newNet(int n_layers, int n_neurons_per_layer[]);
 extern void __real_free_NN(struct NeuralNet* nn);
@@ -19,7 +20,6 @@ extern double* parallel_training_sync_lock(struct NeuralNet* base_nn, double** X
                                            char* opt, double learning_rate, int total_samples, 
                                            int itr, int batch_size, int n_workers);
 
-extern NeuralNet* get_master_test_view(NeuralNet *nn);
 
 
 struct NeuralNet* __wrap_newNet(int n_layers, int n_neurons_per_layer[]) {
