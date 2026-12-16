@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <errno.h>
 
 #include <numaif.h>
 #include <numa.h>
@@ -328,17 +329,86 @@ void detect_numa_topology(void) {
     }
 }
 
-void bind_memory_to_numa_node(void* addr, size_t size, int node) {
-    int max_node = numa_max_node();
-    if (max_node < 0 || node > max_node) return;
+/* Keep logical emulation available for the existing userspace regressions.
+ * For physical-placement experiments opt into fail-closed validation. */
+static int strict_numa_placement(void) {
+    const char *value = getenv("NUMA_STRICT_PLACEMENT");
+    return value && strcmp(value, "1") == 0;
+}
 
-    unsigned long nodemask = (1UL << node);
-    // MPOL_MF_MOVE ensures the kernel moves any pre-faulted pages to the target NUMA socket
-    if (mbind(addr, size, MPOL_BIND, &nodemask, sizeof(unsigned long) * 8, MPOL_MF_STRICT | MPOL_MF_MOVE) < 0) {
-        perror("[NUMA] mbind fallback");
-    } else {
-        printf("[NUMA] Memory range %p-%p bound to NUMA Node %d\n", addr, (char*)addr + size, node);
+static void placement_problem(int node, const char *reason) {
+    int strict = strict_numa_placement();
+    fprintf(stderr, "[NUMA-PLACEMENT] %s node %d: %s\n",
+            strict ? "ERROR" : "WARNING (unverified)", node, reason);
+    if (strict) exit(EXIT_FAILURE);
+}
+
+void bind_memory_to_numa_node(void* addr, size_t size, int node) {
+    /* A logical replica index remains identical to the intended node ID.
+     * Do not silently remap sparse or unavailable physical nodes. */
+    if (numa_available() < 0 || node < 0 || node > numa_max_node() ||
+        numa_node_size64(node, NULL) <= 0) {
+        placement_problem(node, "target node unavailable or has no memory");
+        return;
     }
+
+    struct bitmask *mask = numa_allocate_nodemask();
+    if (!mask || (unsigned long)node >= mask->size) {
+        if (mask) numa_bitmask_free(mask);
+        placement_problem(node, "cannot represent target node in nodemask");
+        return;
+    }
+    numa_bitmask_clearall(mask);
+    numa_bitmask_setbit(mask, (unsigned int)node);
+
+    /* Install the policy BEFORE any write to this new shared-anonymous slab.
+     * No migration is needed. A singleton mask outside the allowed memory
+     * set is rejected by mbind(). */
+    long rc = mbind(addr, size, MPOL_BIND, mask->maskp, mask->size, 0);
+    int err = errno;
+    numa_bitmask_free(mask);
+    if (rc != 0) {
+        char reason[256];
+        snprintf(reason, sizeof(reason), "mbind failed: %s", strerror(err));
+        placement_problem(node, reason);
+        return;
+    }
+    printf("[NUMA-PLACEMENT] policy installed for %p-%p: node %d (residency not yet verified)\n",
+           addr, (char*)addr + size, node);
+}
+
+/* Snapshot every base-page address before returning a strict allocation.
+ * The caller has already write-faulted the whole slab. */
+static void verify_slab_residency(void *addr, int node) {
+    if (!strict_numa_placement()) return;
+    enum { COUNT = PDE_ALIGN_SIZE / PAGE_SIZE };
+    void *pages[COUNT];
+    int status[COUNT];
+    for (size_t i = 0; i < COUNT; ++i) {
+        pages[i] = (char*)addr + i * PAGE_SIZE;
+        status[i] = INT_MIN;
+    }
+    long rc = move_pages(0, COUNT, pages, NULL, status, 0);
+    if (rc != 0) {
+        char reason[256];
+        if (rc < 0)
+            snprintf(reason, sizeof(reason), "move_pages query failed: %s", strerror(errno));
+        else
+            snprintf(reason, sizeof(reason), "move_pages query returned %ld", rc);
+        placement_problem(node, reason);
+        return;
+    }
+    for (size_t i = 0; i < COUNT; ++i) {
+        if (status[i] != node) {
+            char reason[256];
+            snprintf(reason, sizeof(reason), "page %p expected node %d, status=%d",
+                     pages[i], node, status[i]);
+            placement_problem(node, reason);
+            return;
+        }
+    }
+    printf("[NUMA-PLACEMENT] verified %d/%d base-page addresses on node %d\n",
+           COUNT, COUNT, node);
 }
 
 void* mmap_alloc(size_t size) {
@@ -354,7 +424,7 @@ void* mmap_alloc(size_t size) {
 
     void* ret = mmap(addr, aligned_size,
                      PROT_READ | PROT_WRITE,
-                     MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_POPULATE,
+                     MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
                      -1, 0);
 
     if (ret == MAP_FAILED) {
@@ -375,6 +445,8 @@ NeuralNet* newNetSharedAlloc(int n_layers, int n_neurons_per_layer[], size_t ali
     if (aligned_slab_size != (size_t)PDE_ALIGN_SIZE)
         slab_fail("replica stride must be exactly one PMD");
     if (num_numa_nodes <= 0) slab_fail("invalid replica count");
+    if (sysconf(_SC_PAGESIZE) != PAGE_SIZE)
+        slab_fail("unsupported base page size");
     size_t total_map_size = slab_mul((size_t)num_numa_nodes, aligned_slab_size);
     if (total_map_size > (size_t)PTRDIFF_MAX ||
         total_map_size > UINTPTR_MAX - (uintptr_t)base_address)
@@ -391,9 +463,12 @@ NeuralNet* newNetSharedAlloc(int n_layers, int n_neurons_per_layer[], size_t ali
         char* net_addr = (char*)mmap_block + (numa_node * aligned_slab_size);
         bind_memory_to_numa_node(net_addr, aligned_slab_size, numa_node);
 
+        /* Deliberate write-first-touch, after installing this slab's policy.
+         * Touch the full PMD-sized reservation, including the unused tail. */
         for (size_t i = 0; i < aligned_slab_size; i += PAGE_SIZE) {
             *((volatile char*)(net_addr + i)) = 0;
         }
+        verify_slab_residency(net_addr, numa_node);
 
         struct NeuralNet* nn = (struct NeuralNet*)net_addr;
         char* curr = net_addr;
