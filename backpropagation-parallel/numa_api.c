@@ -186,7 +186,7 @@ void back_propagation_accumulate(struct NeuralNet* nn, char* activation_fun, cha
         if (strcmp(loss, "mse") == 0) {
             nn->delta[last][i] = (nn->out[last][i] - nn->targets[i]) * sigmoid_d(nn->in[last][i]);
         } else {
-            nn->delta[last][i] = nn->out[last][i] - nn->targets[i];
+            nn->delta[last][i] = softmax_ce_delta(nn->out[last],nn->targets,nn->n_neurons_per_layer[last],i);
         }
     }
 

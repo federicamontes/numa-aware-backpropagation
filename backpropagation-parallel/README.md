@@ -34,7 +34,10 @@ backpropagation-parallel/
 │   ├── test_numa_topology.c
 │   ├── test_memory_lifecycle.c
 │   ├── test_numa_nn.c
-│   └── test_correctness.c
+│   ├── test_correctness.c
+│   ├── test_numerical_audit.c
+│   ├── test_forward_loss.c
+│   └── test_gradient_check.c
 ├── results_baseline_training/
 ├── Makefile
 └── README.md
@@ -126,7 +129,7 @@ All four applications accept the same optional positional arguments:
 | 1 | `lr` | `0.0001` | Learning rate for the first epoch |
 | 2 | `init_lr` | `0.0001` | Base for subsequent exponential LR decay |
 | 3 | `act` | `relu` | Hidden activation: `relu`, `tanh`, `sigmoid` |
-| 4 | `loss` | `ce` | Cross entropy (`ce`) or mean squared error (`mse`) |
+| 4 | `loss` | `ce` | Cross entropy (`ce`) or half squared error (`mse`) |
 | 5 | `opt` | `adam` | `adam` or `sgd` |
 | 6 | `samples` | `10000` | Training samples per epoch, at most 60,000 |
 | 7 | `batch_size` | `1` | Parallel gradient accumulation window; unused by STD |
@@ -196,4 +199,24 @@ The two-replica run is logical emulation on UMA and may reuse a CPU. `check-poin
 
 ## 7. Current validation boundaries
 
-The allocation investigations passed on a single-node VM, including the logical-replica PES access test. Numerical parity is controlled, not a proof of equivalence to the complete sequential trainer. Still outstanding: actual multi-node physical residency (including after PES), kernel TLB invalidation warning and page-table teardown correctness, strict dedicated-core enforcement, private allocation-failure handling, LOCK IPC sizing and failure handling, concurrent replica updates and Adam states, and full training convergence/accuracy. This structural split intentionally retains the current algorithms and these known limitations.
+The allocation investigations passed on a single-node VM, including controlled logical-replica PES access tests. Actual multi-node physical residency and residency after PMD switching require separate hardware validation.
+
+Forward propagation, activation functions, loss computation and backward gradient computation have been independently validated using deterministic synthetic networks. The validation covers all supported activation/loss combinations, networks with up to two hidden layers, one-hot and normalized soft targets, private gradient accumulation and selected saturated-region numerical cases.
+
+The standard backward implementation and all three compiled NUMA accumulation variants agree with an independent finite-difference reference. The STD sanitizer configuration also passes the numerical regression suite.
+
+The current validation does not establish full sequential-to-parallel training equivalence.
+
+Outstanding investigations include:
+
+- Adam optimizer-step semantics and bias correction.
+- Random-number generation and deterministic initialization.
+- Single-worker end-to-end numerical equivalence.
+- Mini-batch semantics and worker workload partitioning.
+- Concurrent parameter reconciliation and Adam-state updates.
+- Private allocation-failure handling and LOCK IPC sizing.
+- Actual multi-node placement, PES TLB invalidation and page-table teardown correctness.
+- Strict dedicated-core enforcement.
+- Full synthetic-workload and MNIST training convergence and accuracy.
+
+See [tests/README.md](tests/README.md) for numerical and allocation regression coverage, expected results and limitations.

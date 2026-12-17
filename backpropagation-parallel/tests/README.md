@@ -149,3 +149,79 @@ For training regressions, compare identical before/after revisions with the same
 A suite exits zero on success, nonzero on failure (including deliberate negative scenarios when invoked directly), and may use 77 for a skipped/inconclusive placement query. Warnings about missing nodes 1/2 in logical emulation and injected failures are expected; unexpected segmentation faults, failed pointer comparisons, residency mismatches for actual target nodes, hangs or kernel warnings must be investigated. Check the final PASS summaries and exit status, not merely log text.
 
 The allocation suite has been validated on a single-node VM; actual multi-node hardware, PES TLB/teardown correctness, LOCK IPC sizing, strict worker assignment and concurrent training correctness remain separate investigations. See [current project overview](../../README.md).
+
+## 10. Independent numerical validation
+
+The numerical regression suite complements the allocation and memory-representation tests by comparing the production neural network routines against independent mathematical references.
+
+| Source | Purpose |
+|---|---|
+| `test_numerical_audit.c` | Analytical fixtures for activation derivatives, cross-entropy, optimizer behavior and numerical defects |
+| `test_forward_loss.c` | Independent validation of forward propagation, activation functions, loss computation and evaluation metrics |
+| `test_gradient_check.c` | Central finite-difference gradient checking, gradient accumulation and saturated-region numerical stability |
+
+### 10.1 Forward propagation and loss
+
+The forward/loss regression covers asymmetric network dimensions, weight orientation, bias indexing, all supported activation/loss combinations, softmax normalization and translation invariance, extreme logits, probability underflow, normalized soft targets and evaluation bounds.
+
+The STD, ASYNC, ATOMIC and LOCK variants have been validated on deterministic synthetic fixtures. The wrapped NUMA training tests use one replica, one worker and batch size one, without nontrivial PES switching.
+
+Expected result:
+
+`03.2 mismatches: 0`
+
+### 10.2 Backpropagation and numerical gradient checking
+
+The gradient regression covers three network architectures:
+
+- `[2,3]`
+- `[2,3,2]`
+- `[3,4,3,2]`
+
+Every architecture is tested with sigmoid, tanh and ReLU hidden activations, combined with categorical cross-entropy and half-squared-error loss.
+
+The test evaluates all active parameters using two deterministic samples per configuration. An independent scalar implementation using `long double` provides the finite-difference reference.
+
+STD gradients are recovered from actual SGD parameter updates. NUMA gradients are obtained directly from the production private gradient accumulators.
+
+The NUMA configurations additionally verify gradient accumulation, preservation of model parameters and optimizer states, and exclusion of inactive array entries.
+
+| Comparison | Checks per variant | Observed maximum absolute error |
+|---|---:|---:|
+| Production vs independent finite differences | 780 | 1.874e-11 |
+| STD gradients vs independent reference | 780 | 1.695e-12 |
+| NUMA gradients vs independent reference | 780 | 1.695e-12 |
+| NUMA accumulated gradient sums | 780 | Within tolerance |
+
+Expected result:
+
+`03.3 core mismatches: 0`
+
+### 10.3 Saturated-region numerical stability
+
+The `--saturation` option of `test_gradient_check.c` verifies:
+
+- Sigmoid derivative symmetry and preservation of small derivatives.
+- Tanh derivatives at large-magnitude pre-activations.
+- Cross-entropy error signals for highly confident predictions.
+- Dominant-class cancellation avoidance.
+- One-hot and normalized soft targets.
+- Preservation of small gradients in NUMA weight and bias accumulators.
+
+Expected result:
+
+`Saturation mismatches: 0`
+
+All four compiled modes and the STD AddressSanitizer/UndefinedBehaviorSanitizer configuration passed the applicable gradient and saturation regressions.
+
+### 10.4 Validation boundaries
+
+These tests establish forward propagation, loss and backward gradient correctness within the tested numerical domain.
+
+They do not establish correctness of concurrent parameter updates, concurrent Adam moment updates, optimizer-step scheduling, global mini-batch semantics, multi-node reconciliation or full MNIST training convergence.
+
+The numerical audit currently retains two expected failures associated with the use of epoch numbers instead of optimizer update numbers for Adam bias correction.
+
+The RNG signed-integer-overflow defect also remains outstanding and is intentionally excluded from the deterministic numerical fixtures.
+
+Finite-precision limitations remain for sufficiently saturated activations and parameter updates smaller than the representable spacing of a parameter.

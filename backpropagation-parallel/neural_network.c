@@ -267,8 +267,9 @@ void back_propagation(struct NeuralNet* nn, char* activation_fun, double learnin
             double grad = sigmoid_d(nn->in[last_layer][i]);
             nn->delta[last_layer][i] = grad*(nn->out[last_layer][i] - nn->targets[i]);
         }
-        else if(strcmp(loss, "ce") == 0){
-            nn->delta[last_layer][i] = nn->out[last_layer][i] - nn->targets[i];
+        else if (strcmp(loss, "ce") == 0) {
+            nn->delta[last_layer][i] =
+                softmax_ce_delta(nn->out[last_layer], nn->targets, nn->n_neurons_per_layer[last_layer],i);
         }
     }
 

@@ -17,8 +17,11 @@ static inline double sigmoid(double x) {
 
 
 // Derivative of Sigmoid activation function
-static inline double sigmoid_d(double x){
-    return sigmoid(x)*(1-sigmoid(x));
+static inline double sigmoid_d(double x) {
+    double e = exp(-fabs(x));
+    double d = 1.0 + e;
+
+    return e / (d * d);
 }
 
 
@@ -40,7 +43,36 @@ static inline double relu_d(double x){
 }
 
 // Derivative of tanh activation function
-static inline double tanh_d(double x){
-    double res = 1.0 - tanh(x)*tanh(x);
-    return res;
+// changed for numerical stability
+static inline double tanh_d(double x) {
+    double e = exp(-fabs(x));
+    double s = (2.0 * e) / (1.0 + e * e);
+
+    return s * s;
+}
+
+
+// Numerically stable softmax cross-entropy error signal.
+// Assumes normalized target probabilities.
+static inline double softmax_ce_delta(
+    const double* p,
+    const double* y,
+    int n_out,
+    int i
+) {
+    // Avoid cancellation when both probability and target
+    // are close to one.
+    if (p[i] > 0.5 && y[i] > 0.5) {
+
+        double sum_other = 0.0;
+
+        for (int j = 1; j <= n_out; j++) {
+            if (j != i)
+                sum_other += p[j];
+        }
+
+        return (1.0 - y[i]) - sum_other;
+    }
+
+    return p[i] - y[i];
 }
